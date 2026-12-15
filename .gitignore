@@ -1,0 +1,18 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Secrets / local config
+.env
+
+# Local data
+chroma_db/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
