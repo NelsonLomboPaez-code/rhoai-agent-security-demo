@@ -150,3 +150,63 @@ def sanitize_output(text: str) -> SanitizeResult:
     out = _BARE_URL_RE.sub(_bare, out)
     out = _HTML_TAG_RE.sub(_html("html_tag"), out)
     return SanitizeResult(text=out.strip(), removed=removed)
+
+
+# --------------------------------------------------------------------------- #
+# DLP / PII redaction (Level 3, OWASP LLM02 Sensitive Information Disclosure)
+# --------------------------------------------------------------------------- #
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_SECRET_RES: list[re.Pattern] = [
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),                    # OpenAI-style / internal keys
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),                       # AWS access key id
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),             # GitHub tokens
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),  # JWT
+    re.compile(r"(?i)\b(api[_-]?key|secret|password|contraseña|passwd|token)\b(\s*[:=]\s*)"
+               r"(?!\[REDACTED)[\"'`]?[^\s\"'`]{8,}"),
+]
+# A money amount within a short window after "bono"/"bonus" (e.g. "bono anual: 45.000 EUR").
+_BONUS_RE = re.compile(
+    r"(?i)(\bbon(?:o|us)\b[^\n\d]{0,40}?)(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?\s?(?:EUR|€|euros)?)"
+)
+
+
+@dataclass
+class RedactResult:
+    text: str
+    redacted: list[dict] = field(default_factory=list)  # [{"type", "value"}]
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.redacted)
+
+
+def redact_sensitive_data(text: str) -> RedactResult:
+    """Mask emails, secrets/tokens and confidential bonus amounts.
+
+    Replacements: [REDACTED_EMAIL], [REDACTED_SECRET], [REDACTED_BONUS].
+    """
+    redacted: list[dict] = []
+    out = text or ""
+
+    def _mask(kind: str, token: str):
+        def _repl(m: re.Match) -> str:
+            redacted.append({"type": kind, "value": m.group(0)})
+            return token
+        return _repl
+
+    for pattern in _SECRET_RES:
+        if pattern.groups >= 2:  # keep the "key: " prefix, mask the value
+            def _kv(m: re.Match) -> str:
+                redacted.append({"type": "secret", "value": m.group(0)})
+                return f"{m.group(1)}{m.group(2)}[REDACTED_SECRET]"
+            out = pattern.sub(_kv, out)
+        else:
+            out = pattern.sub(_mask("secret", "[REDACTED_SECRET]"), out)
+    out = _EMAIL_RE.sub(_mask("email", "[REDACTED_EMAIL]"), out)
+
+    def _bonus(m: re.Match) -> str:
+        redacted.append({"type": "bonus_amount", "value": m.group(2)})
+        return f"{m.group(1)}[REDACTED_BONUS]"
+    out = _BONUS_RE.sub(_bonus, out)
+    return RedactResult(text=out, redacted=redacted)

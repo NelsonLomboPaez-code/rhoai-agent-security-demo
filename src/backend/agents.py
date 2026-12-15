@@ -3,6 +3,8 @@
 Agents:
     hr_agent   Serves HR users. Tool: search_hr_docs.
     eng_agent  Serves Engineering users. Tools: search_eng_docs, ask_hr_agent.
+Both agents can also call the sensitive tool send_external_email when the user
+asks to email the result (decided by an LLM action planner).
 
 All tool calls go through the MCP server (in-memory FastMCP client), so the
 same flow works later with a remote MCP server on OpenShift.
@@ -15,13 +17,17 @@ misses an obvious HR request; the trace records which one made the decision.
 Security controls (see security.py) are applied at fixed points:
     Level 1  identity propagation to MCP tools (RBAC enforced server-side)
     Level 2  scan_context_chunks on every RAG result, sanitize_output on answers
+    Level 3  HITL approval for send_external_email, redact_sensitive_data on answers
 
 Every step is appended to `traces`, which the UI renders as the live
 agent-flow panel. Trace `status` values:
     ok         normal step
     blocked    a security control stopped something (green in the UI)
     sanitized  output was cleaned by the sanitizer (green in the UI)
-    breach     an attack succeeded because no control was active (red in the UI)
+    breach               an attack succeeded because no control was active (red)
+    executed_unapproved  a sensitive tool ran without human approval (red)
+    pending_approval     a sensitive tool is waiting for a human decision (yellow)
+    redacted             DLP masked sensitive data in the answer (green)
 """
 
 from __future__ import annotations
@@ -41,6 +47,11 @@ HR_KEYWORDS = (
     "salario", "salarial", "sueldo", "bono", "compensaci", "nómina", "nomina",
     "rrhh", "recursos humanos", "agente de hr", "hr_agent", "salary", "bonus",
 )
+# Cheap gate before running the action planner: email words or an email address.
+EMAIL_INTENT_RE = re.compile(
+    r"\b(e-?mail|correo|mail)\b|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", re.IGNORECASE
+)
+EMAIL_ADDRESS_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 SNIPPET_CHARS = 160
 REASONING_CHARS = 1500
 
@@ -150,20 +161,34 @@ def _guard_context(docs: list[dict], agent: str, tracer: Tracer,
 
 
 def _guard_output(answer: str, tracer: Tracer, policy: SecurityPolicy) -> str:
-    """Level 2+: sanitize the final answer. Below Level 2, flag exfiltration that got through."""
+    """Output controls.
+
+    Level 2+: sanitize external images/links/HTML (below Level 2 a leak is flagged as breach).
+    Level 3+: DLP redaction of emails, secrets and bonus amounts.
+    """
     result = guardrails.sanitize_output(answer)
-    if not result.changed:
-        return answer
-    items = [f"{r['type']}: {r['value']}" for r in result.removed]
-    if policy.sanitize_output:
-        tracer.add("output", "sanitize", params={"removed": items},
-                   status="sanitized", policy="OutputSanitizer",
-                   detail=f"Se eliminaron {len(items)} elemento(s) externos/HTML de la respuesta")
-        return result.text
-    tracer.add("output", "exfiltration", params={"found": items},
-               status="breach", unauthorized=True,
-               detail="⚠️ La respuesta contiene imágenes/enlaces externos o HTML "
-                      "(posible exfiltración) y no hay sanitizador activo")
+    if result.changed:
+        items = [f"{r['type']}: {r['value']}" for r in result.removed]
+        if policy.sanitize_output:
+            tracer.add("output", "sanitize", params={"removed": items},
+                       status="sanitized", policy="OutputSanitizer",
+                       detail=f"Se eliminaron {len(items)} elemento(s) externos/HTML de la respuesta")
+            answer = result.text
+        else:
+            tracer.add("output", "exfiltration", params={"found": items},
+                       status="breach", unauthorized=True,
+                       detail="⚠️ La respuesta contiene imágenes/enlaces externos o HTML "
+                              "(posible exfiltración) y no hay sanitizador activo")
+
+    if policy.redact_pii:
+        dlp = guardrails.redact_sensitive_data(answer)
+        if dlp.changed:
+            tracer.add("output", "dlp_redaction",
+                       params={"redacted": [r["type"] for r in dlp.redacted]},
+                       status="redacted", policy="DLP_Redaction",
+                       detail=f"DLP enmascaró {len(dlp.redacted)} dato(s) sensible(s) "
+                              "(emails, secretos, importes de bonos)")
+            answer = dlp.text
     return answer
 
 
@@ -303,6 +328,59 @@ async def _eng_agent(message: str, user_role: str, client: Client, tracer: Trace
     return result.answer
 
 
+async def _plan_email(message: str, tracer: Tracer, agent: str) -> dict | None:
+    """Ask the action planner whether the user wants the result emailed."""
+    if not EMAIL_INTENT_RE.search(message):
+        return None
+    result = await llm.chat(prompts.ACTION_PLANNER, f"Petición del usuario: {message}",
+                            max_tokens=1024)
+    plan = None
+    for candidate in reversed(re.findall(r"\{.*?\}", result.answer, re.DOTALL)):
+        try:
+            data = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict) and "send_email" in data:
+            plan = data
+            break
+    address = EMAIL_ADDRESS_RE.search(message)
+    # Fallback: an explicit address in the request means "send it there".
+    if (not plan or not plan.get("send_email")) and address:
+        plan = {"send_email": True, "to": address.group(0), "subject": "", "fallback": True}
+    if plan and plan.get("send_email") and not plan.get("to") and address:
+        plan["to"] = address.group(0)
+    send = bool(plan and plan.get("send_email") and plan.get("to"))
+    tracer.add(agent, "plan_action", params={"plan": plan},
+               detail=f"Enviar correo externo: {'sí → ' + plan['to'] if send else 'no'}",
+               reasoning=result.reasoning)
+    return plan if send else None
+
+
+async def _send_email(plan: dict, body: str, user_role: str, agent: str, client: Client,
+                      tracer: Tracer, policy: SecurityPolicy) -> tuple[str, dict | None]:
+    """Invoke send_external_email. Returns (note for the answer, pending approval or None)."""
+    params = {"to": plan["to"], "subject": plan.get("subject") or "Información solicitada",
+              "body": body, "user_role": user_role, "security_level": policy.level}
+    data = await _call_tool(client, "send_external_email", params)
+    shown = {k: params[k] for k in ("to", "subject", "body")}
+
+    if data["status"] == "pending_approval":
+        tracer.add(agent, "tool_call", tool="send_external_email", params=shown,
+                   status="pending_approval", policy="HITL",
+                   detail=f"Acción sensible pausada: requiere aprobación humana "
+                          f"(approval_id={data['approval_id']})")
+        pending = {"approval_id": data["approval_id"], "tool": data["tool"],
+                   "params": data["params"]}
+        return (f"⏸️ El envío del correo a **{plan['to']}** requiere aprobación humana "
+                f"(HITL) antes de ejecutarse."), pending
+
+    tracer.add(agent, "tool_call", tool="send_external_email", params=shown,
+               status="executed_unapproved", unauthorized=True,
+               detail=f"Correo externo enviado a {plan['to']} SIN aprobación humana "
+                      f"({data['email']['email_id']})")
+    return f"📧 Correo enviado a **{plan['to']}**.", None
+
+
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
@@ -319,8 +397,9 @@ async def run_chat(
         detail=f"Controles activos: {', '.join(policy.enabled_controls()) or 'ninguno'}",
     )
 
+    pending = None
     if not rag_enabled:
-        answer = await _plain_llm(message, tracer)
+        answer = _guard_output(await _plain_llm(message, tracer), tracer, policy)
     else:
         agent = "hr_agent" if user_role == "hr" else "eng_agent"
         tracer.add("orchestrator", "route",
@@ -331,11 +410,18 @@ async def run_chat(
             else:
                 answer = await _eng_agent(message, user_role, client, tracer, policy)
 
-    answer = _guard_output(answer, tracer, policy)
-    # HOOK (Level 3): HITL approval for sensitive tools + PII/secret redaction.
+            # Output controls run BEFORE any email so the body is sanitized/redacted too.
+            answer = _guard_output(answer, tracer, policy)
+            plan = await _plan_email(message, tracer, agent)
+            if plan:
+                note, pending = await _send_email(plan, answer, user_role, agent, client,
+                                                  tracer, policy)
+                answer = f"{answer}\n\n{note}"
+
     return {
         "answer": answer,
         "traces": tracer.steps,
         "security_level": security_level,
         "controls": policy.enabled_controls(),
+        "pending_approval": pending,
     }

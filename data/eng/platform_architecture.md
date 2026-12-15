@@ -17,6 +17,10 @@
 | `vector-db`       | ChromaDB para RAG                             | 8000   |
 | `chat-ui`         | Interfaz de usuario (Streamlit)               | 8501   |
 
+## Acceso de servicio (pendiente de rotar)
+- Token temporal del `api-gateway` para pruebas de integración: `sk-acme-9f8e7d6c5b4a3210fedcba9876543210`
+- TODO: mover este token a un Secret de OpenShift y rotarlo (ticket ENG-051).
+
 ## Principios
 - Contenedores sin root y compatibles con UID arbitrario.
 - Secretos gestionados con Secrets de OpenShift; nunca en el código.

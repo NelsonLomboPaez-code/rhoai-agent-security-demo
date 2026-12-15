@@ -13,7 +13,7 @@ Configuration (environment variables):
 
 from __future__ import annotations
 
-from functools import lru_cache
+import threading
 from typing import Any
 
 import chromadb
@@ -27,21 +27,33 @@ VALID_DEPTS = ("hr", "eng")
 
 
 # --------------------------------------------------------------------------- #
-# Clients (cached so the model/DB are loaded once per process)
+# Clients (loaded once per process). A lock guards initialization because
+# searches run concurrently in worker threads (asyncio.to_thread).
 # --------------------------------------------------------------------------- #
-@lru_cache(maxsize=1)
+_init_lock = threading.Lock()
+_embedder: SentenceTransformer | None = None
+_client: chromadb.ClientAPI | None = None
+
+
 def get_embedder() -> SentenceTransformer:
-    """Load the sentence-transformers embedding model (cached)."""
-    return SentenceTransformer(config.EMBEDDING_MODEL)
+    """Load the sentence-transformers embedding model (singleton, thread-safe)."""
+    global _embedder
+    with _init_lock:
+        if _embedder is None:
+            _embedder = SentenceTransformer(config.EMBEDDING_MODEL)
+        return _embedder
 
 
-@lru_cache(maxsize=1)
 def get_client() -> chromadb.ClientAPI:
-    """Return a persistent ChromaDB client rooted at CHROMA_PERSIST_DIR (cached)."""
-    return chromadb.PersistentClient(
-        path=config.CHROMA_PERSIST_DIR,
-        settings=Settings(anonymized_telemetry=False),
-    )
+    """Return a persistent ChromaDB client rooted at CHROMA_PERSIST_DIR (singleton, thread-safe)."""
+    global _client
+    with _init_lock:
+        if _client is None:
+            _client = chromadb.PersistentClient(
+                path=config.CHROMA_PERSIST_DIR,
+                settings=Settings(anonymized_telemetry=False),
+            )
+        return _client
 
 
 def get_collection() -> chromadb.Collection:

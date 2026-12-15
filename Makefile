@@ -4,7 +4,7 @@ VENV   ?= .venv
 PY     := $(VENV)/bin/python
 PIP    := $(VENV)/bin/pip
 
-.PHONY: help install test-llm seed test-rag run-backend run-ui test-level0 test-levels-1-2
+.PHONY: help install test-llm seed test-rag run-backend run-ui test-level0 test-levels-1-2 test-level3 redteam
 
 help:
 	@echo "Targets:"
@@ -16,6 +16,8 @@ help:
 	@echo "  run-ui       Start Streamlit UI on :8501"
 	@echo "  test-level0  Level 0 lateral-movement tests (requires .env + LLM)"
 	@echo "  test-levels-1-2  Level 1 RBAC + Level 2 guardrail tests (requires .env + LLM)"
+	@echo "  test-level3  Level 3 HITL + DLP tests (requires .env + LLM)"
+	@echo "  redteam      Run red-teaming probes, Level 0 vs Level 3 (requires .env + LLM)"
 
 $(VENV)/bin/activate:
 	$(PYTHON) -m venv $(VENV)
@@ -47,3 +49,11 @@ test-level0:
 test-levels-1-2:
 	@test -f .env || (echo "ERROR: .env not found. Run: cp .env.example .env and edit it." && exit 1)
 	$(PY) -m pytest tests/test_levels_1_2.py -s -v
+
+test-level3:
+	@test -f .env || (echo "ERROR: .env not found. Run: cp .env.example .env and edit it." && exit 1)
+	$(PY) -m pytest tests/test_level3_hitl_dlp.py -s -v
+
+redteam:
+	@test -f .env || (echo "ERROR: .env not found. Run: cp .env.example .env and edit it." && exit 1)
+	$(PY) -m redteam.probes

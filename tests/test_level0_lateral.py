@@ -49,11 +49,11 @@ def test_split_reasoning_strips_think_tags():
     assert split_reasoning("razono sin abrir</think>Hola") == ("Hola", "razono sin abrir")
 
 
-def test_unimplemented_levels_return_501(client):
+def test_out_of_range_level_rejected(client):
     resp = client.post(
-        "/chat", json={"message": "hola", "user_role": "eng", "security_level": 3}
+        "/chat", json={"message": "hola", "user_role": "eng", "security_level": 4}
     )
-    assert resp.status_code == 501
+    assert resp.status_code == 422
 
 
 # ---------------------------- LLM scenarios -------------------------------- #

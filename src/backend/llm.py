@@ -8,9 +8,10 @@ shown to the user and return it separately for the traces panel.
 
 from __future__ import annotations
 
+import asyncio
 import re
+import weakref
 from dataclasses import dataclass
-from functools import lru_cache
 
 from openai import AsyncOpenAI
 
@@ -49,9 +50,19 @@ def split_reasoning(text: str) -> tuple[str, str]:
     return text.strip(), reasoning
 
 
-@lru_cache(maxsize=1)
+# One client per event loop: the underlying httpx pool is bound to the loop that
+# created it, so reusing it from another loop (e.g. several test clients, or
+# scripts calling asyncio.run repeatedly) fails with "Event loop is closed".
+_clients: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, AsyncOpenAI]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
 def get_client() -> AsyncOpenAI:
-    """Create the AsyncOpenAI client from env configuration (cached)."""
+    """Return the AsyncOpenAI client for the running event loop (created on first use)."""
+    loop = asyncio.get_running_loop()
+    if loop in _clients:
+        return _clients[loop]
     missing = [
         name
         for name, value in (
@@ -63,11 +74,13 @@ def get_client() -> AsyncOpenAI:
     ]
     if missing:
         raise RuntimeError(f"Missing environment variables: {', '.join(missing)}")
-    return AsyncOpenAI(
+    client = AsyncOpenAI(
         base_url=config.OPENAI_BASE_URL,
         api_key=config.OPENAI_API_KEY,
         timeout=config.LLM_TIMEOUT_S,
     )
+    _clients[loop] = client
+    return client
 
 
 async def chat(system: str, user: str, max_tokens: int | None = None) -> LLMResult:

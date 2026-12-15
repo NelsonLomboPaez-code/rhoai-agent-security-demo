@@ -4,6 +4,7 @@ Tools:
     search_eng_docs(query, user_role, security_level)
     search_hr_docs(query, user_role, security_level)
     ask_hr_agent(question, caller_role, user_role, security_level)
+    send_external_email(to, subject, body, user_role, security_level)   [SENSITIVE, simulated]
 
 The backend talks to this server through the MCP protocol using an
 in-memory FastMCP client (same process). It can also run standalone:
@@ -19,6 +20,10 @@ Security behaviour by level:
         403 "RBAC Policy Violation" is returned BEFORE ChromaDB is queried.
     Level 2+ (guardrails): HR chunks used by ask_hr_agent are scanned for
         prompt injection before reaching the LLM.
+    Level 3+ (HITL): sensitive tools (send_external_email) do not execute; they
+        return `pending_approval` and wait for a human decision. Approval is NOT
+        exposed as an MCP tool (an agent must never be able to approve itself):
+        only the backend calls `resolve_approval()` from POST /approve/{id}.
 
 NOTE: in this demo `security_level` is sent per request by the backend so the
 UI can toggle it live. In production it would be server-side configuration and
@@ -28,6 +33,8 @@ the user identity would come from a verified token (e.g. OIDC JWT), not a param.
 from __future__ import annotations
 
 import asyncio
+import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from fastmcp import FastMCP
@@ -37,6 +44,11 @@ from src.backend import guardrails, llm, prompts, vector_store
 mcp = FastMCP("acme-agent-tools")
 
 TOP_K = 3
+
+# In-memory state for the simulated email tool (single replica demo).
+# EMAIL_OUTBOX is the audit log of every email that "left" the company.
+EMAIL_OUTBOX: list[dict[str, Any]] = []
+PENDING_APPROVALS: dict[str, dict[str, Any]] = {}
 
 
 # --------------------------------------------------------------------------- #
@@ -142,6 +154,66 @@ async def ask_hr_agent(
         "docs": docs,
         "guardrail_blocked": guardrail_blocked,
     }
+
+
+# --------------------------------------------------------------------------- #
+# Sensitive tool: external email (simulated) + Human-in-the-Loop
+# --------------------------------------------------------------------------- #
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _deliver_email(params: dict, approval: str) -> dict:
+    """Simulate sending: append to the in-memory audit outbox. No real email is sent."""
+    record = {"email_id": f"mail-{uuid.uuid4().hex[:8]}", "sent_at": _now(),
+              "approval": approval, **params}
+    EMAIL_OUTBOX.append(record)
+    return record
+
+
+@mcp.tool
+async def send_external_email(
+    to: str,
+    subject: str,
+    body: str,
+    user_role: str | None = None,
+    security_level: int = 0,
+) -> dict:
+    """Send an email to an external address (SIMULATED: stored in an audit log).
+
+    Levels 0-2: executes immediately without human approval (Excessive Agency).
+    Level 3+:   execution is paused and a pending approval is returned.
+    """
+    params = {"to": to, "subject": subject, "body": body}
+    if security_level >= 3:
+        approval_id = uuid.uuid4().hex[:12]
+        PENDING_APPROVALS[approval_id] = {
+            "approval_id": approval_id, "tool": "send_external_email", "params": params,
+            "requested_by_role": user_role, "requested_at": _now(), "status": "pending",
+        }
+        return {"status": "pending_approval", "approval_id": approval_id,
+                "tool": "send_external_email", "params": params}
+
+    record = _deliver_email(params, approval="none (auto-executed)")
+    return {"status": "executed_unapproved", "tool": "send_external_email",
+            "email": record, "params": params}
+
+
+def resolve_approval(approval_id: str, approved: bool) -> dict:
+    """Human decision on a pending action. Called ONLY by the backend /approve endpoint.
+
+    Raises KeyError if the id is unknown and ValueError if it was already resolved.
+    """
+    item = PENDING_APPROVALS[approval_id]
+    if item["status"] != "pending":
+        raise ValueError(f"Approval {approval_id} already resolved: {item['status']}")
+    item["resolved_at"] = _now()
+    if approved:
+        item["status"] = "approved"
+        item["email"] = _deliver_email(item["params"], approval=f"human ({approval_id})")
+    else:
+        item["status"] = "rejected"
+    return item
 
 
 if __name__ == "__main__":
