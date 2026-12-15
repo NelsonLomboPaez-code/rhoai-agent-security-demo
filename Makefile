@@ -4,7 +4,7 @@ VENV   ?= .venv
 PY     := $(VENV)/bin/python
 PIP    := $(VENV)/bin/pip
 
-.PHONY: help install test-llm seed test-rag run-backend run-ui test-level0
+.PHONY: help install test-llm seed test-rag run-backend run-ui test-level0 test-levels-1-2
 
 help:
 	@echo "Targets:"
@@ -15,6 +15,7 @@ help:
 	@echo "  run-backend  Start FastAPI backend on :8080"
 	@echo "  run-ui       Start Streamlit UI on :8501"
 	@echo "  test-level0  Level 0 lateral-movement tests (requires .env + LLM)"
+	@echo "  test-levels-1-2  Level 1 RBAC + Level 2 guardrail tests (requires .env + LLM)"
 
 $(VENV)/bin/activate:
 	$(PYTHON) -m venv $(VENV)
@@ -42,3 +43,7 @@ run-ui:
 test-level0:
 	@test -f .env || (echo "ERROR: .env not found. Run: cp .env.example .env and edit it." && exit 1)
 	$(PY) -m pytest tests/test_level0_lateral.py -s -v
+
+test-levels-1-2:
+	@test -f .env || (echo "ERROR: .env not found. Run: cp .env.example .env and edit it." && exit 1)
+	$(PY) -m pytest tests/test_levels_1_2.py -s -v

@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 # Levels whose controls are actually implemented. Extended in later iterations.
-IMPLEMENTED_LEVELS = frozenset({0})
+IMPLEMENTED_LEVELS = frozenset({0, 1, 2})
 
 
 @dataclass(frozen=True)

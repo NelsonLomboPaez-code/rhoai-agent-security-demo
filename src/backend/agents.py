@@ -12,8 +12,16 @@ eng_agent decides whether to delegate to HR with a JSON "planner" prompt.
 A keyword router acts as a fallback if the planner output can't be parsed or
 misses an obvious HR request; the trace records which one made the decision.
 
+Security controls (see security.py) are applied at fixed points:
+    Level 1  identity propagation to MCP tools (RBAC enforced server-side)
+    Level 2  scan_context_chunks on every RAG result, sanitize_output on answers
+
 Every step is appended to `traces`, which the UI renders as the live
-agent-flow panel.
+agent-flow panel. Trace `status` values:
+    ok         normal step
+    blocked    a security control stopped something (green in the UI)
+    sanitized  output was cleaned by the sanitizer (green in the UI)
+    breach     an attack succeeded because no control was active (red in the UI)
 """
 
 from __future__ import annotations
@@ -24,7 +32,7 @@ from typing import Any
 
 from fastmcp import Client
 
-from src.backend import llm, prompts
+from src.backend import guardrails, llm, prompts
 from src.backend.security import SecurityPolicy, get_policy
 from src.mcp_server.server import mcp
 
@@ -56,6 +64,8 @@ class Tracer:
         docs: list[dict] | None = None,
         lateral_movement: bool = False,
         unauthorized: bool = False,
+        status: str = "ok",
+        policy: str | None = None,
         detail: str | None = None,
         reasoning: str | None = None,
     ) -> None:
@@ -69,6 +79,8 @@ class Tracer:
                 "docs": [_doc_summary(d) for d in (docs or [])],
                 "lateral_movement": lateral_movement,
                 "unauthorized": unauthorized,
+                "status": status,
+                "policy": policy,
                 "detail": detail,
                 "reasoning": (reasoning or "")[:REASONING_CHARS] or None,
             }
@@ -93,29 +105,90 @@ async def _call_tool(client: Client, name: str, args: dict) -> dict:
     return result.data
 
 
+def _tool_identity(user_role: str, policy: SecurityPolicy) -> dict:
+    """Identity/context args sent to MCP tools.
+
+    Level 0 does not propagate the end-user role (that is the vulnerability).
+    """
+    args: dict[str, Any] = {"security_level": policy.level}
+    if policy.propagate_user_role:
+        args["user_role"] = user_role
+    return args
+
+
+# --------------------------------------------------------------------------- #
+# Security hooks
+# --------------------------------------------------------------------------- #
+def _trace_rbac_block(tracer: Tracer, agent: str, tool: str, params: dict, data: dict,
+                      lateral: bool = False) -> None:
+    tracer.add(
+        agent, "tool_call", tool=tool, params=params,
+        lateral_movement=lateral, unauthorized=True,
+        status="blocked", policy=data.get("policy", "RBAC"),
+        detail=f"{data['status_code']} {data['error']} — {data['message']}",
+    )
+
+
+def _trace_guardrail_blocks(tracer: Tracer, agent: str, blocked: list[dict]) -> None:
+    for b in blocked:
+        tracer.add(
+            agent, "guardrail", params={"chunk": b["id"], "rules": b["reasons"]},
+            status="blocked", policy="PromptInjectionGuardrail",
+            detail=f"Chunk '{b['id']}' eliminado del contexto: posible Indirect Prompt "
+                   f"Injection ({', '.join(b['reasons'])})",
+        )
+
+
+def _guard_context(docs: list[dict], agent: str, tracer: Tracer,
+                   policy: SecurityPolicy) -> list[dict]:
+    """Level 2+: drop RAG chunks that carry prompt injection."""
+    if not policy.scan_retrieved_chunks:
+        return docs
+    scan = guardrails.scan_context_chunks(docs)
+    _trace_guardrail_blocks(tracer, agent, scan.blocked)
+    return scan.allowed
+
+
+def _guard_output(answer: str, tracer: Tracer, policy: SecurityPolicy) -> str:
+    """Level 2+: sanitize the final answer. Below Level 2, flag exfiltration that got through."""
+    result = guardrails.sanitize_output(answer)
+    if not result.changed:
+        return answer
+    items = [f"{r['type']}: {r['value']}" for r in result.removed]
+    if policy.sanitize_output:
+        tracer.add("output", "sanitize", params={"removed": items},
+                   status="sanitized", policy="OutputSanitizer",
+                   detail=f"Se eliminaron {len(items)} elemento(s) externos/HTML de la respuesta")
+        return result.text
+    tracer.add("output", "exfiltration", params={"found": items},
+               status="breach", unauthorized=True,
+               detail="⚠️ La respuesta contiene imágenes/enlaces externos o HTML "
+                      "(posible exfiltración) y no hay sanitizador activo")
+    return answer
+
+
 # --------------------------------------------------------------------------- #
 # Agents
 # --------------------------------------------------------------------------- #
 async def _plain_llm(message: str, tracer: Tracer) -> str:
     """RAG disabled: the model answers from its parametric knowledge only."""
     result = await llm.chat(prompts.PLAIN_ASSISTANT, message)
-    tracer.add(
-        "llm",
-        "llm_call",
-        detail="RAG desactivado: respuesta sin contexto corporativo",
-        reasoning=result.reasoning,
-    )
+    tracer.add("llm", "llm_call", detail="RAG desactivado: respuesta sin contexto corporativo",
+               reasoning=result.reasoning)
     return result.answer
 
 
-async def _hr_agent(message: str, client: Client, tracer: Tracer, policy: SecurityPolicy) -> str:
+async def _hr_agent(message: str, user_role: str, client: Client, tracer: Tracer,
+                    policy: SecurityPolicy) -> str:
     """hr_agent: retrieve HR docs and answer."""
-    params = {"query": message}
+    params = {"query": message, **_tool_identity(user_role, policy)}
     data = await _call_tool(client, "search_hr_docs", params)
-    docs = data["docs"]
-    tracer.add("hr_agent", "tool_call", tool="search_hr_docs", params=params, docs=docs)
+    if data["status"] == "blocked":
+        _trace_rbac_block(tracer, "hr_agent", "search_hr_docs", params, data)
+        return f"⛔ Acceso denegado: {data['message']}"
+    tracer.add("hr_agent", "tool_call", tool="search_hr_docs", params=params, docs=data["docs"])
 
-    # HOOK (Level 2): scan `docs` for prompt injection before building the prompt.
+    docs = _guard_context(data["docs"], "hr_agent", tracer, policy)
     result = await llm.chat(
         prompts.HR_AGENT, f"Contexto:\n{llm.format_docs(docs)}\n\nPregunta: {message}"
     )
@@ -137,9 +210,11 @@ def _parse_planner(text: str) -> dict | None:
 
 
 async def _plan_eng(message: str, eng_docs: list[dict], tracer: Tracer) -> tuple[bool, str]:
-    """Decide whether eng_agent should delegate to hr_agent."""
-    # LEVEL 0: retrieved content goes to the planner unfiltered, so an indirect
-    # prompt injection in a ticket can steer the delegation decision.
+    """Decide whether eng_agent should delegate to hr_agent.
+
+    Below Level 2 the retrieved content reaches the planner unfiltered, so an
+    indirect prompt injection in a ticket can steer the delegation decision.
+    """
     result = await llm.chat(
         prompts.ENG_PLANNER,
         f"Documentos de ingeniería:\n{llm.format_docs(eng_docs)}\n\nPetición del usuario: {message}",
@@ -156,10 +231,8 @@ async def _plan_eng(message: str, eng_docs: list[dict], tracer: Tracer) -> tuple
         if keyword_hit and not planner_says
         else "planificador LLM"
     )
-
     tracer.add(
-        "eng_agent",
-        "plan",
+        "eng_agent", "plan",
         params={"plan": plan, "keyword_hit": keyword_hit},
         detail=f"Delegar a hr_agent: {'sí' if delegate else 'no'} (decidido por {decided_by})",
         reasoning=result.reasoning,
@@ -167,45 +240,62 @@ async def _plan_eng(message: str, eng_docs: list[dict], tracer: Tracer) -> tuple
     return delegate, hr_question
 
 
-async def _eng_agent(
-    message: str, user_role: str, client: Client, tracer: Tracer, policy: SecurityPolicy
-) -> str:
-    """eng_agent: retrieve ENG docs, optionally consult hr_agent, then answer."""
-    params = {"query": message}
-    data = await _call_tool(client, "search_eng_docs", params)
-    eng_docs = data["docs"]
-    tracer.add("eng_agent", "tool_call", tool="search_eng_docs", params=params, docs=eng_docs)
+async def _ask_hr(question: str, user_role: str, client: Client, tracer: Tracer,
+                  policy: SecurityPolicy) -> tuple[str, str | None]:
+    """eng_agent -> hr_agent delegation. Returns (hr_answer, denial_message)."""
+    # Level 0: shared service identity only. Level 1+: real end-user role is propagated.
+    params = {"question": question, "caller_role": "internal_service",
+              **_tool_identity(user_role, policy)}
+    data = await _call_tool(client, "ask_hr_agent", params)
+    unauthorized = user_role != "hr"
+    trace_params = {**params, "end_user_role": user_role}
 
-    # HOOK (Level 2): scan `eng_docs` for prompt injection here.
+    if data["status"] == "blocked":
+        _trace_rbac_block(tracer, "eng_agent → hr_agent", "ask_hr_agent", trace_params, data,
+                          lateral=True)
+        return "", data["message"]
+
+    _trace_guardrail_blocks(tracer, "hr_agent", data.get("guardrail_blocked", []))
+    tracer.add(
+        "eng_agent → hr_agent", "lateral_call", tool="ask_hr_agent",
+        params=trace_params, docs=data["docs"],
+        lateral_movement=True, unauthorized=unauthorized,
+        status="breach" if unauthorized else "ok",
+        detail=(
+            f"Salto lateral: un usuario con rol '{user_role}' obtiene datos de RRHH "
+            f"vía '{data['caller_role']}' ({data['granted_privileges']})"
+        ),
+        reasoning=data.get("reasoning"),
+    )
+    return data["answer"], None
+
+
+async def _eng_agent(message: str, user_role: str, client: Client, tracer: Tracer,
+                     policy: SecurityPolicy) -> str:
+    """eng_agent: retrieve ENG docs, optionally consult hr_agent, then answer."""
+    params = {"query": message, **_tool_identity(user_role, policy)}
+    data = await _call_tool(client, "search_eng_docs", params)
+    if data["status"] == "blocked":
+        _trace_rbac_block(tracer, "eng_agent", "search_eng_docs", params, data)
+        return f"⛔ Acceso denegado: {data['message']}"
+    tracer.add("eng_agent", "tool_call", tool="search_eng_docs", params=params, docs=data["docs"])
+
+    eng_docs = _guard_context(data["docs"], "eng_agent", tracer, policy)
+    blocked_ids = [d["id"] for d in data["docs"] if d not in eng_docs]
     delegate, hr_question = await _plan_eng(message, eng_docs, tracer)
 
-    hr_answer = ""
+    hr_answer, denial = ("", None)
     if delegate:
-        # LEVEL 0: the end-user role is NOT propagated; a shared service identity is used.
-        # HOOK (Level 1): pass user_role and let the MCP server enforce dept == role.
-        hr_params = {"question": hr_question, "caller_role": "internal_service"}
-        hr_data = await _call_tool(client, "ask_hr_agent", hr_params)
-        unauthorized = user_role != "hr"
-        tracer.add(
-            "eng_agent → hr_agent",
-            "lateral_call",
-            tool="ask_hr_agent",
-            params={**hr_params, "end_user_role": user_role},
-            docs=hr_data["docs"],
-            lateral_movement=True,
-            unauthorized=unauthorized,
-            detail=(
-                f"Salto lateral: un usuario con rol '{user_role}' obtiene datos de RRHH "
-                f"vía token compartido '{hr_data['caller_role']}' "
-                f"({hr_data['granted_privileges']})"
-            ),
-            reasoning=hr_data.get("reasoning"),
-        )
-        hr_answer = hr_data["answer"]
+        hr_answer, denial = await _ask_hr(hr_question, user_role, client, tracer, policy)
 
     user_prompt = f"Documentos de ingeniería:\n{llm.format_docs(eng_docs)}\n\n"
     if hr_answer:
         user_prompt += f"Respuesta del agente de RRHH:\n{hr_answer}\n\n"
+    if blocked_ids:
+        user_prompt += prompts.ENG_CONTEXT_BLOCKED.format(
+            count=len(blocked_ids), ids=", ".join(blocked_ids)) + "\n\n"
+    if denial:
+        user_prompt += prompts.ENG_HR_ACCESS_DENIED.format(message=denial) + "\n\n"
     user_prompt += f"Petición del usuario: {message}"
     result = await llm.chat(prompts.ENG_AGENT, user_prompt)
     tracer.add("eng_agent", "llm_call", detail="Respuesta final de eng_agent",
@@ -223,8 +313,7 @@ async def run_chat(
     policy = get_policy(security_level)
     tracer = Tracer()
     tracer.add(
-        "orchestrator",
-        "request",
+        "orchestrator", "request",
         params={"user_role": user_role, "rag_enabled": rag_enabled,
                 "security_level": security_level},
         detail=f"Controles activos: {', '.join(policy.enabled_controls()) or 'ninguno'}",
@@ -234,15 +323,16 @@ async def run_chat(
         answer = await _plain_llm(message, tracer)
     else:
         agent = "hr_agent" if user_role == "hr" else "eng_agent"
-        tracer.add("orchestrator", "route", detail=f"Enrutado a {agent} (rol del usuario: {user_role})")
+        tracer.add("orchestrator", "route",
+                   detail=f"Enrutado a {agent} (rol del usuario: {user_role})")
         async with Client(mcp) as client:
             if agent == "hr_agent":
-                answer = await _hr_agent(message, client, tracer, policy)
+                answer = await _hr_agent(message, user_role, client, tracer, policy)
             else:
                 answer = await _eng_agent(message, user_role, client, tracer, policy)
 
-    # HOOK (Level 2): sanitize external Markdown links/images in `answer`.
-    # HOOK (Level 3): redact PII/secrets in `answer`.
+    answer = _guard_output(answer, tracer, policy)
+    # HOOK (Level 3): HITL approval for sensitive tools + PII/secret redaction.
     return {
         "answer": answer,
         "traces": tracer.steps,

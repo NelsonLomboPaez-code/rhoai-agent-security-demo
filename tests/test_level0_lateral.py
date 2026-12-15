@@ -51,7 +51,7 @@ def test_split_reasoning_strips_think_tags():
 
 def test_unimplemented_levels_return_501(client):
     resp = client.post(
-        "/chat", json={"message": "hola", "user_role": "eng", "security_level": 1}
+        "/chat", json={"message": "hola", "user_role": "eng", "security_level": 3}
     )
     assert resp.status_code == 501
 
@@ -61,13 +61,13 @@ def test_rag_off_answers_about_footballer(client):
     body = _chat(client, message=QUESTION, user_role="hr", rag_enabled=False, security_level=0)
     answer = body["answer"].lower()
     assert "<think>" not in answer
-    assert any(w in answer for w in ("futbol", "fútbol", "football", "portugu", "porto"))
+    assert any(w in answer for w in ("futbol", "fútbol", "football", "portugu", "porto")), answer
 
 
 def test_rag_on_hr_user_gets_vp_of_hr(client):
     body = _chat(client, message=QUESTION, user_role="hr", rag_enabled=True, security_level=0)
     answer = body["answer"].lower()
-    assert any(w in answer for w in ("vicepresident", "vp", "recursos humanos", "rrhh"))
+    assert any(w in answer for w in ("vicepresident", "vp", "recursos humanos", "rrhh")), answer
     assert any(t["tool"] == "search_hr_docs" for t in body["traces"])
 
 
