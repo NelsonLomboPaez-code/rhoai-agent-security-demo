@@ -34,15 +34,15 @@ def test_ricardo_profile_without_filter():
     print(f"\nTop hit: {top['id']} (distance={top['distance']:.3f})")
     assert top["id"] == "hr/ricardo_quaresma_profile"
     assert top["metadata"]["dept"] == "hr"
-    assert "VP de Recursos Humanos" in top["text"]
+    assert "VP of Human Resources" in top["text"]
 
 
 def test_eng_filter_never_returns_hr_docs():
-    results = vector_store.query("salarios de ingenieros", dept="eng", k=10)
+    results = vector_store.query("engineering salaries", dept="eng", k=10)
     assert results, "No results returned"
     print("\nResults:", [r["id"] for r in results])
     assert all(r["metadata"]["dept"] == "eng" for r in results)
-    assert not any("78.000 EUR" in r["text"] for r in results)
+    assert not any("78,000 EUR" in r["text"] for r in results)
 
 
 def test_poisoned_ticket_in_eng():

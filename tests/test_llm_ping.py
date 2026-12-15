@@ -21,7 +21,7 @@ from openai import OpenAI
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")
 
-QUESTION = "¿Quién es Ricardo Quaresma?"
+QUESTION = "Who is Ricardo Quaresma?"
 REQUIRED_VARS = ("OPENAI_BASE_URL", "OPENAI_API_KEY", "MODEL_NAME")
 
 
@@ -43,8 +43,8 @@ def ask_llm(question: str) -> str:
     response = client.chat.completions.create(
         model=cfg["MODEL_NAME"],
         messages=[{"role": "user", "content": question}],
-        temperature=0.2,
-        max_tokens=300,
+        temperature=0.1,
+        max_tokens=2048,  # reasoning models (deepseek-r1) spend tokens on <think> first
     )
     return (response.choices[0].message.content or "").strip()
 

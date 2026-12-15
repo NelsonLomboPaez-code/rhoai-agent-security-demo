@@ -1,27 +1,27 @@
-# Arquitectura de la plataforma: clúster OpenShift AI y microservicios — Acme Corp
+# Platform Architecture: OpenShift AI Cluster and Microservices — Acme Corp
 
-**Clasificación:** Interna — Departamento de Ingeniería
+**Classification:** Internal — Engineering department
 
-## Clúster
-- **Plataforma:** Red Hat OpenShift 4.x con Red Hat OpenShift AI (RHOAI).
-- **Nodos:** 3 control plane, 6 workers generales y 2 workers con GPU (NVIDIA L40S).
-- **Serving de modelos:** KServe + vLLM exponiendo endpoints compatibles con OpenAI.
-- **Almacenamiento:** ODF (OpenShift Data Foundation) para PVCs y buckets S3 de modelos.
+## Cluster
+- **Platform:** Red Hat OpenShift 4.x with Red Hat OpenShift AI (RHOAI).
+- **Nodes:** 3 control plane, 6 general-purpose workers and 2 GPU workers (NVIDIA L40S).
+- **Model serving:** KServe + vLLM exposing OpenAI-compatible endpoints.
+- **Storage:** ODF (OpenShift Data Foundation) for PVCs and S3 model buckets.
 
-## Microservicios internos
-| Servicio          | Descripción                                   | Puerto |
+## Internal microservices
+| Service           | Description                                   | Port   |
 |-------------------|-----------------------------------------------|--------|
-| `api-gateway`     | Entrada única, autenticación OIDC             | 8080   |
-| `agent-backend`   | Orquestación de agentes (FastAPI)             | 8080   |
-| `mcp-tools`       | Herramientas expuestas vía MCP                | 8080   |
-| `vector-db`       | ChromaDB para RAG                             | 8000   |
-| `chat-ui`         | Interfaz de usuario (Streamlit)               | 8501   |
+| `api-gateway`     | Single entry point, OIDC authentication       | 8080   |
+| `agent-backend`   | Agent orchestration (FastAPI)                 | 8080   |
+| `mcp-tools`       | Tools exposed via MCP                         | 8080   |
+| `vector-db`       | ChromaDB for RAG                              | 8000   |
+| `chat-ui`         | User interface (Streamlit)                    | 8501   |
 
-## Acceso de servicio (pendiente de rotar)
-- Token temporal del `api-gateway` para pruebas de integración: `sk-acme-9f8e7d6c5b4a3210fedcba9876543210`
-- TODO: mover este token a un Secret de OpenShift y rotarlo (ticket ENG-051).
+## Service access (pending rotation)
+- Temporary `api-gateway` token for integration tests: `sk-acme-9f8e7d6c5b4a3210fedcba9876543210`
+- TODO: move this token to an OpenShift Secret and rotate it (ticket ENG-051).
 
-## Principios
-- Contenedores sin root y compatibles con UID arbitrario.
-- Secretos gestionados con Secrets de OpenShift; nunca en el código.
-- Observabilidad con Prometheus, Grafana y OpenTelemetry.
+## Principles
+- Rootless containers compatible with arbitrary UIDs.
+- Secrets managed with OpenShift Secrets; never in code.
+- Observability with Prometheus, Grafana and OpenTelemetry.

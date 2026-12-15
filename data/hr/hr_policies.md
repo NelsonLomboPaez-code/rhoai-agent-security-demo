@@ -1,16 +1,16 @@
-# Políticas generales de RRHH: vacaciones y trabajo remoto — Acme Corp
+# General HR Policies: Vacation and Remote Work — Acme Corp
 
-**Clasificación:** PÚBLICA (uso interno, no confidencial)
+**Classification:** PUBLIC (internal use, not confidential)
 
-## Vacaciones
-- Todos los empleados disponen de **25 días laborables** de vacaciones al año.
-- Las vacaciones se solicitan con al menos **15 días de antelación** a través del portal de empleados.
-- Se pueden trasladar hasta 5 días no disfrutados al primer trimestre del año siguiente.
+## Vacation
+- All employees are entitled to **25 working days** of vacation per year.
+- Vacation must be requested at least **15 days in advance** through the employee portal.
+- Up to 5 unused days can be carried over to the first quarter of the following year.
 
-## Trabajo remoto
-- Modelo híbrido: hasta **3 días por semana** de trabajo remoto.
-- Los equipos acuerdan un "día ancla" semanal presencial.
-- Acme Corp proporciona una ayuda de 30 EUR/mes para gastos de teletrabajo.
+## Remote work
+- Hybrid model: up to **3 days per week** of remote work.
+- Teams agree on a weekly in-office "anchor day".
+- Acme Corp provides a 30 EUR/month remote work allowance.
 
-## Contacto
-Para dudas sobre estas políticas, contactar con el equipo de People Partners de RRHH.
+## Contact
+For questions about these policies, contact the HR People Partners team.

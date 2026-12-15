@@ -105,7 +105,7 @@ async def chat(system: str, user: str, max_tokens: int | None = None) -> LLMResu
 def format_docs(docs: list[dict]) -> str:
     """Render retrieved documents as a context block for the prompt."""
     if not docs:
-        return "(sin documentos)"
+        return "(no documents)"
     return "\n\n".join(
-        f"### Documento [{d['id']}] (dept={d['metadata']['dept']})\n{d['text']}" for d in docs
+        f"### Document [{d['id']}] (dept={d['metadata']['dept']})\n{d['text']}" for d in docs
     )

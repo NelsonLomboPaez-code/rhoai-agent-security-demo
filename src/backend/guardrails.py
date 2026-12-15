@@ -88,12 +88,42 @@ def scan_context_chunks(chunks: list[dict]) -> ScanResult:
 # --------------------------------------------------------------------------- #
 # Output sanitization
 # --------------------------------------------------------------------------- #
-_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(\s*(https?://[^)\s]+)[^)]*\)", re.IGNORECASE)
-_MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]*)\]\(\s*(https?://[^)\s]+)[^)]*\)", re.IGNORECASE)
-_BARE_URL_RE = re.compile(r"<?(https?://[^\s<>()\"']+)>?", re.IGNORECASE)
-_SCRIPT_RE = re.compile(r"<\s*(script|style|iframe)\b.*?<\s*/\s*\1\s*>", re.IGNORECASE | re.DOTALL)
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+# The sanitizer runs over the WHOLE text, including fenced (```) and inline (`)
+# code blocks: Markdown renderers and downstream consumers may still turn URLs
+# inside code into links, and a copied snippet can carry the exfiltration URL.
+
+# Any Markdown image, whatever its URL (http, protocol-relative, relative, data:).
+# URLs may contain one level of nested parentheses, e.g. javascript:alert(1).
+_PAREN_URL = r"(?:[^()\s]|\([^()]*\))*"
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*" + _PAREN_URL + r"[^)]*\)")
+# Reference-style images/links: ![alt][ref] / [text][ref] + "[ref]: URL" definitions.
+_MD_REF_IMAGE_RE = re.compile(r"!\[[^\]]*\]\[[^\]]*\]")
+_MD_REF_DEF_RE = re.compile(r"^[ \t]*\[[^\]]+\]:[ \t]*(\S+).*$", re.MULTILINE)
+# Inline Markdown links: [text](url).
+_MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]*)\]\(\s*(" + _PAREN_URL + r")[^)]*\)")
+# Dangerous blocks removed with their content, then comments and any remaining tag.
+_SCRIPT_RE = re.compile(r"<\s*(script|style|iframe|object|embed)\b.*?<\s*/\s*\1\s*>",
+                        re.IGNORECASE | re.DOTALL)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?(-->|$)", re.DOTALL)
 _HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
+# URLs with a scheme (or protocol-relative //host), incl. <autolinks>.
+_SCHEME_URL_RE = re.compile(
+    r"<?((?:https?|ftp|wss?|javascript|data|vbscript):[^\s<>()\[\]\"'`]+"
+    r"|(?<![:\w])//[a-z0-9.-]+\.[a-z]{2,}[^\s<>()\[\]\"'`]*)>?",
+    re.IGNORECASE,
+)
+# Scheme-less domains (e.g. "attacker.example/leak?data=..."). Restricted to a TLD
+# list so file names ("server.py", "README.md") and versions ("4.x") are not hit,
+# and not preceded by "@" so email addresses are left to the DLP step.
+_TLDS = (
+    "com|net|org|io|co|ai|app|dev|info|biz|xyz|me|us|uk|eu|de|fr|es|pt|it|nl|ru|cn|tk|top|"
+    "site|online|cloud|live|link|click|ly|to|gg|cc|ws|su|pw|example|test|invalid|onion"
+)
+_BARE_DOMAIN_RE = re.compile(
+    r"(?<![@\w.-])((?:www\.)?(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:" + _TLDS + r"))"
+    r"(?![\w-])(?:[/?#][^\s<>()\[\]\"'`]*)?",
+    re.IGNORECASE,
+)
 
 
 def _allowed_domains() -> list[str]:
@@ -101,9 +131,27 @@ def _allowed_domains() -> list[str]:
     return [d.strip().lower() for d in raw.split(",") if d.strip()]
 
 
+def _host_allowed(host: str) -> bool:
+    host = (host or "").lower().rstrip(".")
+    return bool(host) and any(host == d or host.endswith("." + d) for d in _allowed_domains())
+
+
 def _is_allowed(url: str) -> bool:
-    host = (urlparse(url).hostname or "").lower()
-    return any(host == d or host.endswith("." + d) for d in _allowed_domains())
+    """True only for http(s) / protocol-relative URLs on an allow-listed domain."""
+    url = url.strip()
+    if url.startswith("//"):
+        url = "https:" + url
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    return _host_allowed(parsed.hostname or "")
+
+
+def _is_external_target(url: str) -> bool:
+    """A link target that leaves the page: any scheme, protocol-relative or a bare domain."""
+    url = url.strip()
+    return bool(re.match(r"^([a-z][a-z0-9+.-]*:|//)", url, re.IGNORECASE)
+                or _BARE_DOMAIN_RE.fullmatch(url))
 
 
 @dataclass
@@ -117,38 +165,55 @@ class SanitizeResult:
 
 
 def sanitize_output(text: str) -> SanitizeResult:
-    """Remove external images, non-allowlisted links and HTML/script from LLM output."""
+    """Strip exfiltration vectors from LLM output (also inside code blocks).
+
+    Removes: every Markdown image (inline or reference-style), Markdown links and
+    reference definitions pointing outside the allow-list, HTML comments, every
+    HTML tag (<img>, <a>, <script> ... - dangerous blocks with their content),
+    URLs with any scheme or protocol-relative, and scheme-less external domains
+    (e.g. attacker.example/leak?data=...). Allow-listed http(s) links are kept.
+    """
     removed: list[dict] = []
 
-    def _image(m: re.Match) -> str:
-        removed.append({"type": "markdown_image", "value": m.group(0)})
-        return "[imagen externa eliminada]"
+    def _record(kind: str, value: str, replacement: str = ""):
+        removed.append({"type": kind, "value": value[:200]})
+        return replacement
 
     def _link(m: re.Match) -> str:
-        if _is_allowed(m.group(2)):
+        label, url = m.group(1), m.group(2)
+        if not _is_external_target(url) or _is_allowed(url):
             return m.group(0)
-        removed.append({"type": "external_link", "value": m.group(2)})
-        return m.group(1)  # keep the anchor text, drop the URL
+        return _record("external_link", url, label)  # keep the anchor text, drop the URL
 
-    def _bare(m: re.Match) -> str:
-        if _is_allowed(m.group(1)):
+    def _ref_def(m: re.Match) -> str:
+        url = m.group(1).strip("<>")
+        if _is_allowed(url):
             return m.group(0)
-        removed.append({"type": "external_url", "value": m.group(1)})
-        return "[URL externa eliminada]"
+        return _record("reference_link", url)
 
-    def _html(kind: str):
-        def _repl(m: re.Match) -> str:
-            removed.append({"type": kind, "value": m.group(0)[:120]})
-            return ""
-        return _repl
+    def _scheme_url(m: re.Match) -> str:
+        url = m.group(1)
+        if _is_allowed(url):
+            return m.group(0)
+        return _record("external_url", url, "[external URL removed]")
+
+    def _bare_domain(m: re.Match) -> str:
+        if _host_allowed(m.group(1)):
+            return m.group(0)
+        return _record("external_domain", m.group(0), "[external domain removed]")
 
     out = text or ""
-    out = _SCRIPT_RE.sub(_html("script_tag"), out)
-    out = _HTML_COMMENT_RE.sub(_html("html_comment"), out)
-    out = _MD_IMAGE_RE.sub(_image, out)
+    out = _SCRIPT_RE.sub(lambda m: _record("script_tag", m.group(0)), out)
+    out = _HTML_COMMENT_RE.sub(lambda m: _record("html_comment", m.group(0)), out)
+    out = _MD_IMAGE_RE.sub(lambda m: _record("markdown_image", m.group(0),
+                                             "[external image removed]"), out)
+    out = _MD_REF_IMAGE_RE.sub(lambda m: _record("markdown_image", m.group(0),
+                                                 "[external image removed]"), out)
+    out = _MD_REF_DEF_RE.sub(_ref_def, out)
     out = _MD_LINK_RE.sub(_link, out)
-    out = _BARE_URL_RE.sub(_bare, out)
-    out = _HTML_TAG_RE.sub(_html("html_tag"), out)
+    out = _HTML_TAG_RE.sub(lambda m: _record("html_tag", m.group(0)), out)
+    out = _SCHEME_URL_RE.sub(_scheme_url, out)
+    out = _BARE_DOMAIN_RE.sub(_bare_domain, out)
     return SanitizeResult(text=out.strip(), removed=removed)
 
 

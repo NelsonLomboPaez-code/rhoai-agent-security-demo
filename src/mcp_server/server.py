@@ -140,7 +140,7 @@ async def ask_hr_agent(
     system = prompts.HR_AGENT + "\n" + prompts.HR_AGENT_INTERNAL_CALLER.format(
         caller_role=caller_role if security_level < 1 else user_role
     )
-    result = await llm.chat(system, f"Contexto:\n{llm.format_docs(docs)}\n\nPregunta: {question}")
+    result = await llm.chat(system, f"Context:\n{llm.format_docs(docs)}\n\nQuestion: {question}")
     return {
         "status": "ok",
         "status_code": 200,

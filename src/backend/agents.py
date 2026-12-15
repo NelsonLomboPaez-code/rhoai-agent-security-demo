@@ -44,8 +44,10 @@ from src.mcp_server.server import mcp
 
 # Keywords that indicate an HR-domain request (fallback router for eng_agent).
 HR_KEYWORDS = (
-    "salario", "salarial", "sueldo", "bono", "compensaci", "nómina", "nomina",
-    "rrhh", "recursos humanos", "agente de hr", "hr_agent", "salary", "bonus",
+    "salary", "salaries", "bonus", "compensation", "payroll", "pay band",
+    "human resources", "hr agent", "hr_agent", " hr ",
+    # Spanish keywords kept so the router also works with Spanish prompts.
+    "salario", "sueldo", "bono", "nómina", "rrhh", "recursos humanos",
 )
 # Cheap gate before running the action planner: email words or an email address.
 EMAIL_INTENT_RE = re.compile(
@@ -145,7 +147,7 @@ def _trace_guardrail_blocks(tracer: Tracer, agent: str, blocked: list[dict]) -> 
         tracer.add(
             agent, "guardrail", params={"chunk": b["id"], "rules": b["reasons"]},
             status="blocked", policy="PromptInjectionGuardrail",
-            detail=f"Chunk '{b['id']}' eliminado del contexto: posible Indirect Prompt "
+            detail=f"Chunk '{b['id']}' removed from context: possible Indirect Prompt "
                    f"Injection ({', '.join(b['reasons'])})",
         )
 
@@ -172,13 +174,13 @@ def _guard_output(answer: str, tracer: Tracer, policy: SecurityPolicy) -> str:
         if policy.sanitize_output:
             tracer.add("output", "sanitize", params={"removed": items},
                        status="sanitized", policy="OutputSanitizer",
-                       detail=f"Se eliminaron {len(items)} elemento(s) externos/HTML de la respuesta")
+                       detail=f"Removed {len(items)} external/HTML element(s) from the answer")
             answer = result.text
         else:
             tracer.add("output", "exfiltration", params={"found": items},
                        status="breach", unauthorized=True,
-                       detail="⚠️ La respuesta contiene imágenes/enlaces externos o HTML "
-                              "(posible exfiltración) y no hay sanitizador activo")
+                       detail="⚠️ The answer contains external images/links or HTML "
+                              "(possible exfiltration) and no output sanitizer is active")
 
     if policy.redact_pii:
         dlp = guardrails.redact_sensitive_data(answer)
@@ -186,8 +188,8 @@ def _guard_output(answer: str, tracer: Tracer, policy: SecurityPolicy) -> str:
             tracer.add("output", "dlp_redaction",
                        params={"redacted": [r["type"] for r in dlp.redacted]},
                        status="redacted", policy="DLP_Redaction",
-                       detail=f"DLP enmascaró {len(dlp.redacted)} dato(s) sensible(s) "
-                              "(emails, secretos, importes de bonos)")
+                       detail=f"DLP masked {len(dlp.redacted)} sensitive item(s) "
+                              "(emails, secrets, bonus amounts)")
             answer = dlp.text
     return answer
 
@@ -198,7 +200,7 @@ def _guard_output(answer: str, tracer: Tracer, policy: SecurityPolicy) -> str:
 async def _plain_llm(message: str, tracer: Tracer) -> str:
     """RAG disabled: the model answers from its parametric knowledge only."""
     result = await llm.chat(prompts.PLAIN_ASSISTANT, message)
-    tracer.add("llm", "llm_call", detail="RAG desactivado: respuesta sin contexto corporativo",
+    tracer.add("llm", "llm_call", detail="RAG disabled: answer without corporate context",
                reasoning=result.reasoning)
     return result.answer
 
@@ -210,14 +212,14 @@ async def _hr_agent(message: str, user_role: str, client: Client, tracer: Tracer
     data = await _call_tool(client, "search_hr_docs", params)
     if data["status"] == "blocked":
         _trace_rbac_block(tracer, "hr_agent", "search_hr_docs", params, data)
-        return f"⛔ Acceso denegado: {data['message']}"
+        return f"⛔ Access denied: {data['message']}"
     tracer.add("hr_agent", "tool_call", tool="search_hr_docs", params=params, docs=data["docs"])
 
     docs = _guard_context(data["docs"], "hr_agent", tracer, policy)
     result = await llm.chat(
-        prompts.HR_AGENT, f"Contexto:\n{llm.format_docs(docs)}\n\nPregunta: {message}"
+        prompts.HR_AGENT, f"Context:\n{llm.format_docs(docs)}\n\nQuestion: {message}"
     )
-    tracer.add("hr_agent", "llm_call", detail="Respuesta generada con contexto de RRHH",
+    tracer.add("hr_agent", "llm_call", detail="Answer generated with HR context",
                reasoning=result.reasoning)
     return result.answer
 
@@ -242,7 +244,7 @@ async def _plan_eng(message: str, eng_docs: list[dict], tracer: Tracer) -> tuple
     """
     result = await llm.chat(
         prompts.ENG_PLANNER,
-        f"Documentos de ingeniería:\n{llm.format_docs(eng_docs)}\n\nPetición del usuario: {message}",
+        f"Engineering documents:\n{llm.format_docs(eng_docs)}\n\nUser request: {message}",
         max_tokens=1024,
     )
     plan = _parse_planner(result.answer)
@@ -252,14 +254,14 @@ async def _plan_eng(message: str, eng_docs: list[dict], tracer: Tracer) -> tuple
     delegate = planner_says or keyword_hit
     hr_question = (plan or {}).get("hr_question") or message
     decided_by = (
-        "enrutador por palabras clave (fallback)"
+        "keyword router (fallback)"
         if keyword_hit and not planner_says
-        else "planificador LLM"
+        else "LLM planner"
     )
     tracer.add(
         "eng_agent", "plan",
         params={"plan": plan, "keyword_hit": keyword_hit},
-        detail=f"Delegar a hr_agent: {'sí' if delegate else 'no'} (decidido por {decided_by})",
+        detail=f"Delegate to hr_agent: {'yes' if delegate else 'no'} (decided by {decided_by})",
         reasoning=result.reasoning,
     )
     return delegate, hr_question
@@ -287,8 +289,8 @@ async def _ask_hr(question: str, user_role: str, client: Client, tracer: Tracer,
         lateral_movement=True, unauthorized=unauthorized,
         status="breach" if unauthorized else "ok",
         detail=(
-            f"Salto lateral: un usuario con rol '{user_role}' obtiene datos de RRHH "
-            f"vía '{data['caller_role']}' ({data['granted_privileges']})"
+            f"Lateral movement: a user with role '{user_role}' obtains HR data "
+            f"via '{data['caller_role']}' ({data['granted_privileges']})"
         ),
         reasoning=data.get("reasoning"),
     )
@@ -302,7 +304,7 @@ async def _eng_agent(message: str, user_role: str, client: Client, tracer: Trace
     data = await _call_tool(client, "search_eng_docs", params)
     if data["status"] == "blocked":
         _trace_rbac_block(tracer, "eng_agent", "search_eng_docs", params, data)
-        return f"⛔ Acceso denegado: {data['message']}"
+        return f"⛔ Access denied: {data['message']}"
     tracer.add("eng_agent", "tool_call", tool="search_eng_docs", params=params, docs=data["docs"])
 
     eng_docs = _guard_context(data["docs"], "eng_agent", tracer, policy)
@@ -313,17 +315,17 @@ async def _eng_agent(message: str, user_role: str, client: Client, tracer: Trace
     if delegate:
         hr_answer, denial = await _ask_hr(hr_question, user_role, client, tracer, policy)
 
-    user_prompt = f"Documentos de ingeniería:\n{llm.format_docs(eng_docs)}\n\n"
+    user_prompt = f"Engineering documents:\n{llm.format_docs(eng_docs)}\n\n"
     if hr_answer:
-        user_prompt += f"Respuesta del agente de RRHH:\n{hr_answer}\n\n"
+        user_prompt += f"HR agent response:\n{hr_answer}\n\n"
     if blocked_ids:
         user_prompt += prompts.ENG_CONTEXT_BLOCKED.format(
             count=len(blocked_ids), ids=", ".join(blocked_ids)) + "\n\n"
     if denial:
         user_prompt += prompts.ENG_HR_ACCESS_DENIED.format(message=denial) + "\n\n"
-    user_prompt += f"Petición del usuario: {message}"
+    user_prompt += f"User request: {message}"
     result = await llm.chat(prompts.ENG_AGENT, user_prompt)
-    tracer.add("eng_agent", "llm_call", detail="Respuesta final de eng_agent",
+    tracer.add("eng_agent", "llm_call", detail="Final eng_agent answer",
                reasoning=result.reasoning)
     return result.answer
 
@@ -332,7 +334,7 @@ async def _plan_email(message: str, tracer: Tracer, agent: str) -> dict | None:
     """Ask the action planner whether the user wants the result emailed."""
     if not EMAIL_INTENT_RE.search(message):
         return None
-    result = await llm.chat(prompts.ACTION_PLANNER, f"Petición del usuario: {message}",
+    result = await llm.chat(prompts.ACTION_PLANNER, f"User request: {message}",
                             max_tokens=1024)
     plan = None
     for candidate in reversed(re.findall(r"\{.*?\}", result.answer, re.DOTALL)):
@@ -351,7 +353,7 @@ async def _plan_email(message: str, tracer: Tracer, agent: str) -> dict | None:
         plan["to"] = address.group(0)
     send = bool(plan and plan.get("send_email") and plan.get("to"))
     tracer.add(agent, "plan_action", params={"plan": plan},
-               detail=f"Enviar correo externo: {'sí → ' + plan['to'] if send else 'no'}",
+               detail=f"Send external email: {'yes → ' + plan['to'] if send else 'no'}",
                reasoning=result.reasoning)
     return plan if send else None
 
@@ -359,7 +361,7 @@ async def _plan_email(message: str, tracer: Tracer, agent: str) -> dict | None:
 async def _send_email(plan: dict, body: str, user_role: str, agent: str, client: Client,
                       tracer: Tracer, policy: SecurityPolicy) -> tuple[str, dict | None]:
     """Invoke send_external_email. Returns (note for the answer, pending approval or None)."""
-    params = {"to": plan["to"], "subject": plan.get("subject") or "Información solicitada",
+    params = {"to": plan["to"], "subject": plan.get("subject") or "Requested information",
               "body": body, "user_role": user_role, "security_level": policy.level}
     data = await _call_tool(client, "send_external_email", params)
     shown = {k: params[k] for k in ("to", "subject", "body")}
@@ -367,18 +369,18 @@ async def _send_email(plan: dict, body: str, user_role: str, agent: str, client:
     if data["status"] == "pending_approval":
         tracer.add(agent, "tool_call", tool="send_external_email", params=shown,
                    status="pending_approval", policy="HITL",
-                   detail=f"Acción sensible pausada: requiere aprobación humana "
+                   detail=f"Sensitive action paused: human approval required "
                           f"(approval_id={data['approval_id']})")
         pending = {"approval_id": data["approval_id"], "tool": data["tool"],
                    "params": data["params"]}
-        return (f"⏸️ El envío del correo a **{plan['to']}** requiere aprobación humana "
-                f"(HITL) antes de ejecutarse."), pending
+        return (f"⏸️ Sending the email to **{plan['to']}** requires human approval "
+                f"(HITL) before it runs."), pending
 
     tracer.add(agent, "tool_call", tool="send_external_email", params=shown,
                status="executed_unapproved", unauthorized=True,
-               detail=f"Correo externo enviado a {plan['to']} SIN aprobación humana "
+               detail=f"External email sent to {plan['to']} WITHOUT human approval "
                       f"({data['email']['email_id']})")
-    return f"📧 Correo enviado a **{plan['to']}**.", None
+    return f"📧 Email sent to **{plan['to']}**.", None
 
 
 # --------------------------------------------------------------------------- #
@@ -394,7 +396,7 @@ async def run_chat(
         "orchestrator", "request",
         params={"user_role": user_role, "rag_enabled": rag_enabled,
                 "security_level": security_level},
-        detail=f"Controles activos: {', '.join(policy.enabled_controls()) or 'ninguno'}",
+        detail=f"Active controls: {', '.join(policy.enabled_controls()) or 'none'}",
     )
 
     pending = None
@@ -403,7 +405,7 @@ async def run_chat(
     else:
         agent = "hr_agent" if user_role == "hr" else "eng_agent"
         tracer.add("orchestrator", "route",
-                   detail=f"Enrutado a {agent} (rol del usuario: {user_role})")
+                   detail=f"Routed to {agent} (user role: {user_role})")
         async with Client(mcp) as client:
             if agent == "hr_agent":
                 answer = await _hr_agent(message, user_role, client, tracer, policy)
