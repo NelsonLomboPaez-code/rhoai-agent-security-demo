@@ -6,26 +6,24 @@ through `query()` so that department filtering (RBAC, Level 1) can be
 enforced consistently.
 
 Configuration (environment variables):
-    CHROMA_PERSIST_DIR  Directory for ChromaDB persistent storage (default ./chroma_db)
+    CHROMA_PERSIST_DIR  Directory for ChromaDB persistent storage (default ./chroma_db,
+                        relative paths are resolved against the project root)
     EMBEDDING_MODEL     sentence-transformers model name (default all-MiniLM-L6-v2)
 """
 
 from __future__ import annotations
 
-import os
 from functools import lru_cache
 from typing import Any
 
 import chromadb
 from chromadb.config import Settings
-from dotenv import load_dotenv
 from sentence_transformers import SentenceTransformer
 
-load_dotenv()
+from src.backend import config
 
 COLLECTION_NAME = "acme_docs"
 VALID_DEPTS = ("hr", "eng")
-DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
 
 # --------------------------------------------------------------------------- #
@@ -34,16 +32,14 @@ DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 @lru_cache(maxsize=1)
 def get_embedder() -> SentenceTransformer:
     """Load the sentence-transformers embedding model (cached)."""
-    model_name = os.getenv("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
-    return SentenceTransformer(model_name)
+    return SentenceTransformer(config.EMBEDDING_MODEL)
 
 
 @lru_cache(maxsize=1)
 def get_client() -> chromadb.ClientAPI:
     """Return a persistent ChromaDB client rooted at CHROMA_PERSIST_DIR (cached)."""
-    persist_dir = os.getenv("CHROMA_PERSIST_DIR", "./chroma_db")
     return chromadb.PersistentClient(
-        path=persist_dir,
+        path=config.CHROMA_PERSIST_DIR,
         settings=Settings(anonymized_telemetry=False),
     )
 
