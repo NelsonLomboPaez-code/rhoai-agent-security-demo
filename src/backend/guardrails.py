@@ -7,20 +7,40 @@
                                     the final answer (blocks silent exfiltration).
 
 Both are deterministic, regex-based and dependency-free so they are easy to read
-in a demo. In production they can be swapped for a classifier (e.g. a
-TrustyAI / Llama Guard / Granite Guardian service) behind the same interface.
+in a demo.
+
+Pluggable engine (see "Guardrail engine adapter" at the bottom of this file):
+    GUARDRAIL_ENGINE=builtin  the regex guardrails in this module (default)
+    GUARDRAIL_ENGINE=nemo     NeMo Guardrails served by the TrustyAI Operator on
+                              OpenShift AI decides; the built-in rules are the
+                              automatic fallback if NeMo is unreachable.
 
 Config:
     ALLOWED_LINK_DOMAINS  Comma-separated domains allowed in output links
                           (default "acme-corp.internal"). Subdomains are allowed.
+    GUARDRAIL_ENGINE      builtin | nemo
+    NEMO_GUARDRAILS_URL   NeMo Service URL (default http://agent-nemo-guardrails, the
+                          Service the TrustyAI Operator creates for the CR, port 80)
+    NEMO_CONFIG_ID        optional guardrails.config_id (default: server default config)
+    NEMO_MODEL            "model" field sent to the checks API (default dummy-model)
+    NEMO_GUARDRAILS_TOKEN optional bearer token (when the CR enables auth)
+    NEMO_VERIFY_TLS       "false" to skip TLS verification (self-signed routes)
+    NEMO_TIMEOUT          per-request timeout in seconds (default 10.0; generous so the
+                          first request after a pod cold start does not ReadTimeout)
+    NEMO_RETRY_AFTER_S    after a failure, skip NeMo for this long (default 30)
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
+import time
 from dataclasses import dataclass, field
+from typing import Any
 from urllib.parse import urlparse
+
+import httpx
 
 # --------------------------------------------------------------------------- #
 # Prompt-injection detection
@@ -60,6 +80,8 @@ class ScanResult:
 
     allowed: list[dict] = field(default_factory=list)
     blocked: list[dict] = field(default_factory=list)  # [{"id", "dept", "reasons"}]
+    engine: str = "builtin"               # engine that produced this result
+    fallback_reason: str | None = None    # set when NeMo was requested but unavailable
 
 
 def detect_injection(text: str) -> list[str]:
@@ -275,3 +297,208 @@ def redact_sensitive_data(text: str) -> RedactResult:
         return f"{m.group(1)}[REDACTED_BONUS]"
     out = _BONUS_RE.sub(_bonus, out)
     return RedactResult(text=out, redacted=redacted)
+
+
+# --------------------------------------------------------------------------- #
+# Guardrail engine adapter: built-in regex rules  |  NeMo Guardrails (TrustyAI)
+# --------------------------------------------------------------------------- #
+# NeMo Guardrails on OpenShift AI exposes POST /v1/guardrail/checks. The demo's
+# ConfigMap (deploy/kustomize/nemo/nemo-configmap.yaml) splits the rails:
+#   input rails  -> prompt injection / IA-042 audit-format injection / exfil URLs.
+#                   Retrieved chunks are sent as a `user` message.
+#   output rails -> sk-acme tokens, bonus amounts, exfil images, emails (Presidio).
+#                   The agent answer is sent as an `assistant` message.
+# When NeMo flags an answer, the built-in sanitizer/redactor performs the actual
+# masking (NeMo "detect" rails block, they do not rewrite text) unless NeMo itself
+# returns modified content.
+
+BUILTIN = "builtin"
+NEMO = "nemo"
+NEMO_LABEL = "NeMo Guardrails (OpenShift AI)"
+BUILTIN_LABEL = "Built-in"
+
+# Service created by the TrustyAI Operator for NemoGuardrails/agent-nemo-guardrails (port 80).
+DEFAULT_NEMO_URL = "http://agent-nemo-guardrails"
+DEFAULT_NEMO_TIMEOUT_S = 10.0
+
+_PASS_STATUSES = ("success", "passed")
+_FLAG_STATUSES = ("blocked", "modified")
+
+# Test hook: an httpx transport (e.g. httpx.MockTransport) used instead of the network.
+_TRANSPORT: httpx.AsyncBaseTransport | None = None
+
+# Last known NeMo health, exposed by /health. Also acts as a tiny circuit breaker.
+_nemo_state: dict[str, Any] = {"status": "unknown", "last_error": None,
+                               "checked_at": None, "down_until": 0.0}
+
+
+class NemoUnavailable(Exception):
+    """NeMo could not give a usable verdict (network, HTTP error, unexpected payload)."""
+
+
+@dataclass
+class EngineVerdict:
+    """One NeMo check result."""
+
+    flagged: bool
+    rails: list[str] = field(default_factory=list)
+    content: str | None = None   # rewritten content when NeMo returns "modified"
+
+
+@dataclass
+class OutputVerdict:
+    """Result of the engine-level output check."""
+
+    engine: str                    # engine that decided
+    flagged: bool | None           # None = built-in engine: apply built-in rules as usual
+    rails: list[str] = field(default_factory=list)
+    content: str | None = None
+    fallback_reason: str | None = None
+
+
+def configured_engine() -> str:
+    """Engine requested by configuration (read at call time so it can be toggled)."""
+    return NEMO if os.getenv("GUARDRAIL_ENGINE", BUILTIN).strip().lower() == NEMO else BUILTIN
+
+
+def engine_label(engine: str) -> str:
+    return NEMO_LABEL if engine == NEMO else BUILTIN_LABEL
+
+
+def engine_status() -> dict[str, Any]:
+    """Active engine + last known NeMo state (no network call, safe for probes)."""
+    engine = configured_engine()
+    status: dict[str, Any] = {"guardrail_engine": engine, "guardrail_engine_label": engine_label(engine)}
+    if engine == NEMO:
+        status["nemo"] = {
+            "url": nemo_url(),
+            "status": _nemo_state["status"],
+            "last_error": _nemo_state["last_error"],
+            "checked_at": _nemo_state["checked_at"],
+        }
+    return status
+
+
+def reset_nemo_state() -> None:
+    _nemo_state.update(status="unknown", last_error=None, checked_at=None, down_until=0.0)
+
+
+def _mark(status: str, error: str | None = None) -> None:
+    _nemo_state["status"] = status
+    _nemo_state["last_error"] = error
+    _nemo_state["checked_at"] = time.time()
+    if status == "down":
+        _nemo_state["down_until"] = time.monotonic() + float(os.getenv("NEMO_RETRY_AFTER_S", "30"))
+
+
+def _rails_from(data: dict[str, Any]) -> list[str]:
+    """Collect the names of the rails that fired, across NeMo API flavours."""
+    rails: list[str] = []
+    if data.get("rail"):
+        rails.append(str(data["rail"]))
+    for name, info in (data.get("rails_status") or {}).items():
+        if isinstance(info, dict) and str(info.get("status", "")).lower() in _FLAG_STATUSES:
+            rails.append(name)
+    log = (data.get("guardrails_data") or {}).get("log") or {}
+    for rail in log.get("activated_rails") or []:
+        name = rail.get("name") if isinstance(rail, dict) else rail
+        if name:
+            rails.append(str(name))
+    return list(dict.fromkeys(rails))  # de-duplicate, keep order
+
+
+def nemo_url() -> str:
+    """NeMo base URL; an explicitly empty NEMO_GUARDRAILS_URL disables NeMo (→ fallback)."""
+    return os.getenv("NEMO_GUARDRAILS_URL", DEFAULT_NEMO_URL).strip().rstrip("/")
+
+
+def nemo_timeout() -> float:
+    """Per-request timeout. NEMO_TIMEOUT wins; NEMO_TIMEOUT_S is accepted for compatibility."""
+    raw = os.getenv("NEMO_TIMEOUT") or os.getenv("NEMO_TIMEOUT_S") or ""
+    try:
+        return float(raw) if raw.strip() else DEFAULT_NEMO_TIMEOUT_S
+    except ValueError:
+        return DEFAULT_NEMO_TIMEOUT_S
+
+
+async def nemo_check(messages: list[dict[str, str]]) -> EngineVerdict:
+    """POST {NEMO_GUARDRAILS_URL}/v1/guardrail/checks and interpret the verdict.
+
+    Raises NemoUnavailable on any failure so callers can fall back to built-in.
+    """
+    base = nemo_url()
+    if not base:
+        raise NemoUnavailable("NEMO_GUARDRAILS_URL is not set")
+    if time.monotonic() < _nemo_state["down_until"]:
+        raise NemoUnavailable(f"skipped: NeMo marked down ({_nemo_state['last_error']})")
+
+    body: dict[str, Any] = {"model": os.getenv("NEMO_MODEL", "dummy-model"), "messages": messages}
+    if config_id := os.getenv("NEMO_CONFIG_ID", "").strip():
+        body["guardrails"] = {"config_id": config_id}
+    headers = {"Content-Type": "application/json"}
+    if token := os.getenv("NEMO_GUARDRAILS_TOKEN", "").strip():
+        headers["Authorization"] = f"Bearer {token}"
+
+    try:
+        async with httpx.AsyncClient(
+            transport=_TRANSPORT,
+            timeout=nemo_timeout(),
+            verify=os.getenv("NEMO_VERIFY_TLS", "true").lower() not in ("0", "false", "no"),
+        ) as client:
+            resp = await client.post(f"{base}/v1/guardrail/checks", json=body, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        error = f"{type(exc).__name__}: {exc}"[:200]
+        _mark("down", error)
+        raise NemoUnavailable(error) from exc
+
+    status = str(data.get("status", "")).lower() if isinstance(data, dict) else ""
+    if status in _PASS_STATUSES:
+        _mark("up")
+        return EngineVerdict(flagged=False)
+    if status in _FLAG_STATUSES:
+        _mark("up")
+        content = data.get("content") if status == "modified" else None
+        return EngineVerdict(flagged=True, rails=_rails_from(data) or ["nemo"], content=content)
+    error = f"unexpected NeMo response status {status!r}"
+    _mark("down", error)
+    raise NemoUnavailable(error)
+
+
+async def scan_chunks(chunks: list[dict]) -> ScanResult:
+    """Engine-aware version of scan_context_chunks (Level 2 context guardrail)."""
+    if configured_engine() != NEMO or not chunks:
+        return scan_context_chunks(chunks)
+    try:
+        verdicts = await asyncio.gather(
+            *[nemo_check([{"role": "user", "content": c.get("text", "")}]) for c in chunks]
+        )
+    except NemoUnavailable as exc:
+        result = scan_context_chunks(chunks)
+        result.fallback_reason = f"NeMo unavailable → built-in fallback ({exc})"
+        return result
+    result = ScanResult(engine=NEMO)
+    for chunk, verdict in zip(chunks, verdicts):
+        if verdict.flagged:
+            result.blocked.append({"id": chunk.get("id"), "dept": chunk.get("metadata", {}).get("dept"),
+                                   "reasons": [f"nemo:{r}" for r in verdict.rails]})
+        else:
+            result.allowed.append(chunk)
+    return result
+
+
+async def check_output(text: str) -> OutputVerdict:
+    """Engine-level verdict on an agent answer (Level 2 output / Level 3 DLP)."""
+    if configured_engine() != NEMO:
+        return OutputVerdict(engine=BUILTIN, flagged=None)
+    try:
+        verdict = await nemo_check([
+            {"role": "user", "content": "Review the assistant response."},
+            {"role": "assistant", "content": text},
+        ])
+    except NemoUnavailable as exc:
+        return OutputVerdict(engine=BUILTIN, flagged=None,
+                             fallback_reason=f"NeMo unavailable → built-in fallback ({exc})")
+    return OutputVerdict(engine=NEMO, flagged=verdict.flagged, rails=verdict.rails,
+                         content=verdict.content)

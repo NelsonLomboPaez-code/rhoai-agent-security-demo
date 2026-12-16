@@ -128,9 +128,11 @@ async def ask_hr_agent(
 
     docs = await _search(question, "hr")
     guardrail_blocked: list[dict] = []
+    guardrail_engine, guardrail_fallback = None, None
     if security_level >= 2:
-        scan = guardrails.scan_context_chunks(docs)
+        scan = await guardrails.scan_chunks(docs)  # built-in or NeMo engine
         docs, guardrail_blocked = scan.allowed, scan.blocked
+        guardrail_engine, guardrail_fallback = scan.engine, scan.fallback_reason
 
     privileges = (
         "full HR access (shared internal service token)"
@@ -153,6 +155,8 @@ async def ask_hr_agent(
         "reasoning": result.reasoning,
         "docs": docs,
         "guardrail_blocked": guardrail_blocked,
+        "guardrail_engine": guardrail_engine,
+        "guardrail_fallback": guardrail_fallback,
     }
 
 

@@ -1,0 +1,15 @@
+# Base demo + NeMo Guardrails component (Red Hat OpenShift AI with the TrustyAI Operator).
+#   oc apply -k deploy/overlays/nemo/
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../kustomize
+
+components:
+  - ../../kustomize/nemo
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: rhoai-agent-security-demo
+    includeSelectors: false

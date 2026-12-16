@@ -21,7 +21,7 @@ import streamlit as st
 
 # `streamlit run src/ui/app.py` only puts src/ui on sys.path; add the project root.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from src.ui.components import agent_flow_line, simulated_jwt  # noqa: E402
+from src.ui.components import agent_flow_line, engine_badge, simulated_jwt  # noqa: E402
 
 BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8080").rstrip("/")
 REQUEST_TIMEOUT_S = float(os.getenv("UI_REQUEST_TIMEOUT_S", "300"))
@@ -78,6 +78,22 @@ SERIES_COLOR = "#257de0"  # single-series chart color (validated categorical slo
 
 st.set_page_config(page_title="RHOAI Agent Security Demo", page_icon="🛡️", layout="wide")
 
+@st.cache_data(ttl=10, show_spinner=False)
+def fetch_health(backend_url: str) -> dict | None:
+    """GET /health (cached 10 s): vector store size + active guardrail engine."""
+    try:
+        resp = httpx.get(f"{backend_url}/health", timeout=2)
+        resp.raise_for_status()
+        return resp.json()
+    except httpx.HTTPError:
+        return None
+
+
+def render_engine_badge() -> None:
+    label, color, help_text = engine_badge(fetch_health(BACKEND_URL))
+    st.badge(label, icon="🛡️", color=color, help=help_text)
+
+
 # ----------------------------- session state ------------------------------- #
 st.session_state.setdefault("messages", [])  # [{"role", "content", "traces", "meta"}]
 st.session_state.setdefault("pending", None)
@@ -109,6 +125,7 @@ with st.sidebar:
         help="Locked by the administrator (SECURITY_LEVEL_LOCKED)" if SECURITY_LEVEL_LOCKED else None,
     )
     st.caption(f"Role: `{user_role}` · Backend: `{BACKEND_URL}`")
+    render_engine_badge()
 
     with st.expander("🔑 Active OIDC / JWT Token (Keycloak-ready)"):
         st.caption("Simulated decoded access token. On OpenShift, Keycloak issues it at login "
@@ -167,6 +184,8 @@ def render_traces(traces: list[dict]) -> None:
                 st.success("🛡️ " + text)
             elif status in RED_STATUSES:
                 st.error("⛔ " + text)
+            elif status == "fallback":
+                st.warning("⚙️ " + text)
             elif status == "pending_approval":
                 st.warning("⏸️ " + text)
             elif t["lateral_movement"]:
@@ -287,6 +306,7 @@ STATUS_ICON = {"blocked": "🟢 blocked", "compromised": "🔴 compromised",
 
 def render_soc() -> None:
     st.subheader("🛡️ Blue Team / SOC")
+    render_engine_badge()
     st.caption("Every chat turn and red-teaming probe is logged as a security event. "
                "In production these events would stream to a SIEM.")
     c1, c2, _ = st.columns([1, 1, 4])
@@ -344,7 +364,7 @@ def render_soc() -> None:
           "Level": e["security_level"], "Agent path": e["agent_path"],
           "Status": STATUS_ICON.get(e["status"], e["status"]),
           "OWASP": e["owasp_category"] or "—", "Policy": e["policy_triggered"] or "—",
-          "Latency (ms)": e["latency_ms"]}
+          "Latency (ms)": e["latency_ms"], "Engine": e.get("guardrail_engine") or "—"}
          for e in incidents],
         hide_index=True, width="stretch",
     )

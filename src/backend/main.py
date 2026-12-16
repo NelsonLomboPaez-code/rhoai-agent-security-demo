@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 
 from redteam.probes import run_redteam
 from redteam.report import render_html
-from src.backend import agents, telemetry, vector_store
+from src.backend import agents, guardrails, telemetry, vector_store
 from src.mcp_server import server
 
 logger = logging.getLogger("backend")
@@ -51,6 +51,9 @@ class ChatResponse(BaseModel):
     security_level: int
     controls: list[str]
     pending_approval: dict[str, Any] | None = None
+    guardrail_engine: str = "builtin"
+    guardrail_engines_used: list[str] = Field(default_factory=list)
+    guardrail_fallback: bool = False
 
 
 class ApprovalRequest(BaseModel):
@@ -64,8 +67,11 @@ class RedTeamRequest(BaseModel):
 @app.get("/health")
 @app.get("/healthz")
 def health() -> dict:
-    """Probe endpoint. Reports how many documents are loaded in the vector store."""
-    return {"status": "ok", "documents": vector_store.count()}
+    """Probe endpoint: vector store size + active guardrail engine.
+
+    Never calls NeMo (probes must not depend on it); reports its last known state.
+    """
+    return {"status": "ok", "documents": vector_store.count(), **guardrails.engine_status()}
 
 
 @app.post("/chat", response_model=ChatResponse)

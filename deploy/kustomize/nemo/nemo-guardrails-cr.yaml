@@ -1,0 +1,24 @@
+# NeMo Guardrails server managed by the TrustyAI Operator (Red Hat OpenShift AI).
+# Requires the TrustyAI component enabled in the DataScienceCluster.
+#
+# The rails used here are deterministic (regex + Presidio), so no LLM is called:
+# OPENAI_API_KEY is a placeholder only because the server expects the variable.
+#
+# Auth is left disabled so the backend can reach the Service in-cluster. To require
+# a bearer token, add the annotation `security.opendatahub.io/enable-auth: "true"`
+# and set NEMO_GUARDRAILS_TOKEN (+ the https URL) on the backend.
+apiVersion: trustyai.opendatahub.io/v1alpha1
+kind: NemoGuardrails
+metadata:
+  name: agent-nemo-guardrails
+  labels:
+    app.kubernetes.io/component: guardrails
+spec:
+  nemoConfigs:
+    - name: agent-config
+      configMaps:
+        - nemo-agent-config
+      default: true
+  env:
+    - name: OPENAI_API_KEY
+      value: placeholder

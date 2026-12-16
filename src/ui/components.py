@@ -2,6 +2,7 @@
 
     agent_flow_line(traces, user_label, user_role) -> "👤 Ana [eng] ➔ 🤖 eng_agent ➔ 🚫 403 hr_agent"
     simulated_jwt(user_label, user_role)           -> OIDC/JWT payload as Keycloak would issue it
+    engine_badge(health)                           -> guardrail engine badge (label, color, help)
 """
 
 from __future__ import annotations
@@ -36,6 +37,9 @@ def agent_flow_line(traces: list[dict], user_label: str, user_role: str) -> str:
             steps.append(f"🤖 {agent}")
         elif t.get("agent") == "llm":
             steps.append("🧠 LLM (no RAG)")
+        elif action == "engine_fallback":
+            if "⚙️ NeMo down → built-in" not in steps:
+                steps.append("⚙️ NeMo down → built-in")
         elif action == "guardrail" and status == "blocked":
             steps.append("🛡️ injection blocked")
         elif tool == "ask_hr_agent":
@@ -83,3 +87,21 @@ def simulated_jwt(user_label: str, user_role: str, now: int | None = None) -> di
         "groups": [ident["group"]],
         "scope": "openid profile email",
     }
+
+
+def engine_badge(health: dict | None) -> tuple[str, str, str]:
+    """(label, color, help) for the guardrail-engine badge, from GET /health."""
+    if not health:
+        return ("Guardrails Engine: unknown (backend offline)", "gray",
+                "The backend /health endpoint did not respond.")
+    if health.get("guardrail_engine") == "nemo":
+        nemo = health.get("nemo") or {}
+        if nemo.get("status") == "down":
+            return ("Guardrails Engine: NeMo Guardrails (OpenShift AI) · unreachable → Built-in fallback",
+                    "orange", f"NeMo at {nemo.get('url')} failed: {nemo.get('last_error')}. "
+                              "Built-in guardrails are protecting requests.")
+        state = "ready" if nemo.get("status") == "up" else "configured (not called yet)"
+        return ("Guardrails Engine: NeMo Guardrails (OpenShift AI)", "green",
+                f"TrustyAI-managed NeMo Guardrails at {nemo.get('url')} · {state}")
+    return ("Guardrails Engine: Built-in", "blue",
+            "Deterministic regex guardrails inside the backend (GUARDRAIL_ENGINE=builtin).")

@@ -143,6 +143,7 @@ def record_event(
     policies: list[str] | None = None,
     approval_id: str | None = None,
     detail: str | None = None,
+    guardrail_engine: str | None = None,
 ) -> dict[str, Any]:
     """Append one security event to the log and return it."""
     categories = owasp_categories or ([owasp_category] if owasp_category else [])
@@ -162,6 +163,7 @@ def record_event(
         "latency_ms": round(latency_ms, 1),
         "approval_id": approval_id,
         "detail": detail,
+        "guardrail_engine": guardrail_engine,
     }
     with _lock:
         _events.append(event)
@@ -173,8 +175,12 @@ def record_chat(result: dict[str, Any], user_role: str, security_level: int,
     """Record a /chat turn."""
     summary = summarize_traces(result)
     pending = result.get("pending_approval") or {}
+    engine = result.get("guardrail_engine")
+    if engine and result.get("guardrail_fallback"):
+        engine = f"{engine}→builtin (fallback)"
     return record_event(source="chat", user_role=user_role, security_level=security_level,
-                        latency_ms=latency_ms, approval_id=pending.get("approval_id"), **summary)
+                        latency_ms=latency_ms, approval_id=pending.get("approval_id"),
+                        guardrail_engine=engine, **summary)
 
 
 def record_probe(probe_result: dict[str, Any]) -> dict[str, Any] | None:

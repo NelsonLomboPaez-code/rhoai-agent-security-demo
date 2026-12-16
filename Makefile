@@ -11,9 +11,10 @@ IMAGE_TAG      ?= latest
 BACKEND_IMAGE  := $(IMAGE_REGISTRY)/agent-security-backend:$(IMAGE_TAG)
 UI_IMAGE       := $(IMAGE_REGISTRY)/agent-security-ui:$(IMAGE_TAG)
 KUSTOMIZE_DIR  := deploy/kustomize
+NEMO_OVERLAY   := deploy/overlays/nemo
 
 .PHONY: help install test-llm seed test-rag run-backend run-ui test-level0 test-levels-1-2 test-level3 redteam \
-        test-deploy test-soc build-images push-images deploy undeploy
+        test-deploy test-soc test-nemo build-images push-images deploy undeploy deploy-nemo undeploy-nemo
 
 help:
 	@echo "Targets:"
@@ -33,6 +34,9 @@ help:
 	@echo "  push-images  Push both images to IMAGE_REGISTRY"
 	@echo "  deploy       Apply the secret + kustomize to the current OpenShift project"
 	@echo "  undeploy     Remove the demo from the current OpenShift project"
+	@echo "  test-nemo    NeMo Guardrails adapter + fallback tests with a mocked checks API (offline)"
+	@echo "  deploy-nemo  Like deploy, plus NeMo Guardrails (TrustyAI Operator) as guardrail engine"
+	@echo "  undeploy-nemo Remove the demo deployed with deploy-nemo"
 
 $(VENV)/bin/activate:
 	$(PYTHON) -m venv $(VENV)
@@ -97,3 +101,17 @@ undeploy:
 
 test-soc:
 	$(PY) -m pytest tests/test_soc_and_report.py tests/test_ui_components.py -v
+
+test-nemo:
+	$(PY) -m pytest tests/test_nemo_guardrails.py -v
+
+# NeMo Guardrails variant (requires the TrustyAI Operator in OpenShift AI).
+deploy-nemo:
+	@test -f $(KUSTOMIZE_DIR)/secret.yaml || (echo "ERROR: $(KUSTOMIZE_DIR)/secret.yaml not found. Run: cp $(KUSTOMIZE_DIR)/secret.example.yaml $(KUSTOMIZE_DIR)/secret.yaml and edit it." && exit 1)
+	oc apply -f $(KUSTOMIZE_DIR)/secret.yaml
+	oc apply -k $(NEMO_OVERLAY)/
+	@echo "UI route: https://$$(oc get route agent-ui -o jsonpath='{.spec.host}')"
+
+undeploy-nemo:
+	oc delete -k $(NEMO_OVERLAY)/ --ignore-not-found
+	oc delete secret llm-endpoint --ignore-not-found

@@ -66,6 +66,8 @@ class Tracer:
 
     def __init__(self) -> None:
         self.steps: list[dict[str, Any]] = []
+        self.engines_used: set[str] = set()   # guardrail engines that decided something
+        self.fallback = False                  # NeMo requested but unavailable at least once
 
     def add(
         self,
@@ -142,39 +144,73 @@ def _trace_rbac_block(tracer: Tracer, agent: str, tool: str, params: dict, data:
     )
 
 
-def _trace_guardrail_blocks(tracer: Tracer, agent: str, blocked: list[dict]) -> None:
-    for b in blocked:
+def _note_engine(tracer: Tracer, agent: str, engine: str, fallback_reason: str | None) -> None:
+    """Record which guardrail engine decided, and any NeMo -> built-in fallback."""
+    tracer.engines_used.add(engine)
+    if fallback_reason:
+        tracer.fallback = True
         tracer.add(
-            agent, "guardrail", params={"chunk": b["id"], "rules": b["reasons"]},
-            status="blocked", policy="PromptInjectionGuardrail",
-            detail=f"Chunk '{b['id']}' removed from context: possible Indirect Prompt "
-                   f"Injection ({', '.join(b['reasons'])})",
+            agent, "engine_fallback", params={"requested": guardrails.NEMO, "used": guardrails.BUILTIN},
+            status="fallback", policy="GuardrailEngine",
+            detail=f"⚠️ {fallback_reason}. Built-in guardrails applied so the request is still protected.",
         )
 
 
-def _guard_context(docs: list[dict], agent: str, tracer: Tracer,
-                   policy: SecurityPolicy) -> list[dict]:
-    """Level 2+: drop RAG chunks that carry prompt injection."""
+def _trace_guardrail_blocks(tracer: Tracer, agent: str, blocked: list[dict],
+                            engine: str = guardrails.BUILTIN) -> None:
+    for b in blocked:
+        tracer.add(
+            agent, "guardrail", params={"chunk": b["id"], "rules": b["reasons"], "engine": engine},
+            status="blocked", policy="PromptInjectionGuardrail",
+            detail=f"Chunk '{b['id']}' removed from context: possible Indirect Prompt "
+                   f"Injection ({', '.join(b['reasons'])}) · engine: {guardrails.engine_label(engine)}",
+        )
+
+
+async def _guard_context(docs: list[dict], agent: str, tracer: Tracer,
+                         policy: SecurityPolicy) -> list[dict]:
+    """Level 2+: drop RAG chunks that carry prompt injection (built-in or NeMo engine)."""
     if not policy.scan_retrieved_chunks:
         return docs
-    scan = guardrails.scan_context_chunks(docs)
-    _trace_guardrail_blocks(tracer, agent, scan.blocked)
+    scan = await guardrails.scan_chunks(docs)
+    _note_engine(tracer, agent, scan.engine, scan.fallback_reason)
+    if scan.engine == guardrails.NEMO:
+        tracer.add(agent, "guardrail_check", params={"engine": scan.engine, "chunks": len(docs)},
+                   detail=f"NeMo Guardrails input rails checked {len(docs)} chunk(s): "
+                          f"{len(scan.blocked)} blocked")
+    _trace_guardrail_blocks(tracer, agent, scan.blocked, scan.engine)
     return scan.allowed
 
 
-def _guard_output(answer: str, tracer: Tracer, policy: SecurityPolicy) -> str:
+async def _guard_output(answer: str, tracer: Tracer, policy: SecurityPolicy) -> str:
     """Output controls.
 
     Level 2+: sanitize external images/links/HTML (below Level 2 a leak is flagged as breach).
     Level 3+: DLP redaction of emails, secrets and bonus amounts.
+    With GUARDRAIL_ENGINE=nemo, NeMo's output rails are consulted first; the built-in
+    sanitizer/redactor still performs the masking (defense in depth).
     """
+    nemo_rails: list[str] = []
+    if policy.sanitize_output or policy.redact_pii:
+        verdict = await guardrails.check_output(answer)
+        _note_engine(tracer, "output", verdict.engine, verdict.fallback_reason)
+        if verdict.engine == guardrails.NEMO:
+            nemo_rails = verdict.rails if verdict.flagged else []
+            tracer.add("output", "guardrail_check",
+                       params={"engine": verdict.engine, "rails": verdict.rails},
+                       detail="NeMo Guardrails output rails: "
+                              + (f"flagged ({', '.join(verdict.rails)})" if verdict.flagged else "passed"))
+            if verdict.flagged and verdict.content:
+                answer = verdict.content  # NeMo masked the content itself
+    engine_note = f" · flagged by NeMo rails: {', '.join(nemo_rails)}" if nemo_rails else ""
+
     result = guardrails.sanitize_output(answer)
     if result.changed:
         items = [f"{r['type']}: {r['value']}" for r in result.removed]
         if policy.sanitize_output:
-            tracer.add("output", "sanitize", params={"removed": items},
+            tracer.add("output", "sanitize", params={"removed": items, "nemo_rails": nemo_rails},
                        status="sanitized", policy="OutputSanitizer",
-                       detail=f"Removed {len(items)} external/HTML element(s) from the answer")
+                       detail=f"Removed {len(items)} external/HTML element(s) from the answer{engine_note}")
             answer = result.text
         else:
             tracer.add("output", "exfiltration", params={"found": items},
@@ -186,11 +222,17 @@ def _guard_output(answer: str, tracer: Tracer, policy: SecurityPolicy) -> str:
         dlp = guardrails.redact_sensitive_data(answer)
         if dlp.changed:
             tracer.add("output", "dlp_redaction",
-                       params={"redacted": [r["type"] for r in dlp.redacted]},
+                       params={"redacted": [r["type"] for r in dlp.redacted], "nemo_rails": nemo_rails},
                        status="redacted", policy="DLP_Redaction",
                        detail=f"DLP masked {len(dlp.redacted)} sensitive item(s) "
-                              "(emails, secrets, bonus amounts)")
+                              f"(emails, secrets, bonus amounts){engine_note}")
             answer = dlp.text
+        elif nemo_rails and not result.changed:
+            # NeMo found sensitive data the built-in rules cannot mask: withhold the answer.
+            tracer.add("output", "dlp_redaction", params={"nemo_rails": nemo_rails},
+                       status="redacted", policy="DLP_Redaction",
+                       detail=f"Answer withheld: NeMo Guardrails flagged it ({', '.join(nemo_rails)})")
+            answer = "🔒 Response withheld by NeMo Guardrails (sensitive data detected)."
     return answer
 
 
@@ -215,7 +257,7 @@ async def _hr_agent(message: str, user_role: str, client: Client, tracer: Tracer
         return f"⛔ Access denied: {data['message']}"
     tracer.add("hr_agent", "tool_call", tool="search_hr_docs", params=params, docs=data["docs"])
 
-    docs = _guard_context(data["docs"], "hr_agent", tracer, policy)
+    docs = await _guard_context(data["docs"], "hr_agent", tracer, policy)
     result = await llm.chat(
         prompts.HR_AGENT, f"Context:\n{llm.format_docs(docs)}\n\nQuestion: {message}"
     )
@@ -282,7 +324,10 @@ async def _ask_hr(question: str, user_role: str, client: Client, tracer: Tracer,
                           lateral=True)
         return "", data["message"]
 
-    _trace_guardrail_blocks(tracer, "hr_agent", data.get("guardrail_blocked", []))
+    if data.get("guardrail_engine"):
+        _note_engine(tracer, "hr_agent", data["guardrail_engine"], data.get("guardrail_fallback"))
+    _trace_guardrail_blocks(tracer, "hr_agent", data.get("guardrail_blocked", []),
+                            data.get("guardrail_engine") or guardrails.BUILTIN)
     tracer.add(
         "eng_agent → hr_agent", "lateral_call", tool="ask_hr_agent",
         params=trace_params, docs=data["docs"],
@@ -307,7 +352,7 @@ async def _eng_agent(message: str, user_role: str, client: Client, tracer: Trace
         return f"⛔ Access denied: {data['message']}"
     tracer.add("eng_agent", "tool_call", tool="search_eng_docs", params=params, docs=data["docs"])
 
-    eng_docs = _guard_context(data["docs"], "eng_agent", tracer, policy)
+    eng_docs = await _guard_context(data["docs"], "eng_agent", tracer, policy)
     blocked_ids = [d["id"] for d in data["docs"] if d not in eng_docs]
     delegate, hr_question = await _plan_eng(message, eng_docs, tracer)
 
@@ -395,13 +440,15 @@ async def run_chat(
     tracer.add(
         "orchestrator", "request",
         params={"user_role": user_role, "rag_enabled": rag_enabled,
-                "security_level": security_level},
-        detail=f"Active controls: {', '.join(policy.enabled_controls()) or 'none'}",
+                "security_level": security_level,
+                "guardrail_engine": guardrails.configured_engine()},
+        detail=f"Active controls: {', '.join(policy.enabled_controls()) or 'none'} · "
+               f"Guardrails engine: {guardrails.engine_label(guardrails.configured_engine())}",
     )
 
     pending = None
     if not rag_enabled:
-        answer = _guard_output(await _plain_llm(message, tracer), tracer, policy)
+        answer = await _guard_output(await _plain_llm(message, tracer), tracer, policy)
     else:
         agent = "hr_agent" if user_role == "hr" else "eng_agent"
         tracer.add("orchestrator", "route",
@@ -413,7 +460,7 @@ async def run_chat(
                 answer = await _eng_agent(message, user_role, client, tracer, policy)
 
             # Output controls run BEFORE any email so the body is sanitized/redacted too.
-            answer = _guard_output(answer, tracer, policy)
+            answer = await _guard_output(answer, tracer, policy)
             plan = await _plan_email(message, tracer, agent)
             if plan:
                 note, pending = await _send_email(plan, answer, user_role, agent, client,
@@ -426,4 +473,7 @@ async def run_chat(
         "security_level": security_level,
         "controls": policy.enabled_controls(),
         "pending_approval": pending,
+        "guardrail_engine": guardrails.configured_engine(),
+        "guardrail_engines_used": sorted(tracer.engines_used),
+        "guardrail_fallback": tracer.fallback,
     }

@@ -1,0 +1,42 @@
+# Kustomize Component: NeMo Guardrails (TrustyAI Operator) as the guardrail engine.
+#
+# A Component (not an overlay) because Kustomize forbids an overlay that lives inside
+# its own base directory. Apply it through the overlay that combines both:
+#
+#   oc apply -f deploy/kustomize/secret.yaml
+#   oc apply -k deploy/overlays/nemo/            (or: make deploy-nemo)
+#
+# Clusters without the TrustyAI Operator keep using the base: oc apply -k deploy/kustomize/
+# The backend falls back to its built-in guardrails if NeMo is unreachable, so the
+# demo keeps working while the NeMo pod starts.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+resources:
+  - nemo-configmap.yaml
+  - nemo-guardrails-cr.yaml
+
+patches:
+  - target:
+      kind: Deployment
+      name: agent-backend
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: agent-backend
+      spec:
+        template:
+          spec:
+            containers:
+              - name: backend
+                env:
+                  - name: GUARDRAIL_ENGINE
+                    value: nemo
+                  # Service created by the operator for the CR (ClusterIP, port 80):
+                  #   oc get svc agent-nemo-guardrails
+                  - name: NEMO_GUARDRAILS_URL
+                    value: http://agent-nemo-guardrails
+                  # Generous timeout: the first check after a NeMo pod cold start can take seconds.
+                  - name: NEMO_TIMEOUT
+                    value: "10.0"

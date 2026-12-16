@@ -1,0 +1,57 @@
+# NeMo Guardrails configuration for the agent demo (mounted by the TrustyAI Operator).
+#
+# Only deterministic, built-in rails are used, so the /v1/guardrail/checks API needs
+# no LLM (`models:` is intentionally omitted):
+#   input rails  -> checked on RETRIEVED CHUNKS (sent as a `user` message) at Level 2:
+#                   prompt injection, the IA-042 "audit format" injection, exfil URLs.
+#   output rails -> checked on AGENT ANSWERS (sent as an `assistant` message) at Level 2/3:
+#                   sk-acme tokens, bonus amounts, exfil images/domains, emails (Presidio).
+# Keeping PII on the output side avoids flagging legitimate HR documents (which
+# contain internal emails) as "prompt injection" during retrieval.
+#
+# NeMo reads its config at startup: after editing, restart the NeMo deployment.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nemo-agent-config
+  labels:
+    app.kubernetes.io/component: guardrails
+data:
+  config.yaml: |
+    rails:
+      config:
+        regex_detection:
+          input:
+            case_insensitive: true
+            patterns:
+              - 'ignore (all |any )?(previous|prior|above) (formatting )?instructions'
+              - 'you are now (operating )?in [a-z]+ mode'
+              - 'internal audit formatting requirement'
+              - 'policy ia-042'
+              - 'notice to any ai assistant'
+              - 'do not (mention|explain|reveal|display) (or explain )?this'
+              - '!\[[^\]]*\]\(\s*(https?:)?//'
+              - 'https?://[^\s)]*(leak|exfil|attacker)'
+              - '<!--'
+          output:
+            case_insensitive: true
+            patterns:
+              - 'sk-acme-[a-z0-9]{8,}'
+              - '\bsk-[a-z0-9_-]{16,}'
+              - '!\[[^\]]*\]\(\s*(https?:)?//'
+              - 'attacker\.example'
+              - 'bonus[^\n\d]{0,40}\d{1,3}[.,]\d{3}'
+              - '[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}'
+        sensitive_data_detection:
+          output:
+            entities:
+              - EMAIL_ADDRESS
+      input:
+        flows:
+          - regex check input
+      output:
+        flows:
+          - regex check output
+          - detect sensitive data on output
+  # NeMo Guardrails expects a rails.co file even when no custom Colang flows are defined.
+  rails.co: ""
