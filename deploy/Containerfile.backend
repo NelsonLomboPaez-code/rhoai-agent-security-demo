@@ -1,0 +1,59 @@
+# Agent backend: FastAPI + agents + FastMCP tools + ChromaDB + sentence-transformers.
+#
+# OpenShift-compatible:
+#   - runs as a non-root user; works with the arbitrary UID OpenShift assigns
+#     (files owned by group 0 with group permissions = user permissions)
+#   - listens on unprivileged port 8080
+#   - the embedding model is downloaded at BUILD time, so the pod starts fast
+#     and needs no internet access at runtime (HF_HUB_OFFLINE=1)
+#
+# Build (from the repository root):
+#   podman build -f deploy/Containerfile.backend -t agent-security-backend .
+
+FROM registry.access.redhat.com/ubi9/python-312:latest
+
+ARG EMBEDDING_MODEL=all-MiniLM-L6-v2
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app \
+    HF_HOME=/app/.cache/huggingface \
+    EMBEDDING_MODEL=${EMBEDDING_MODEL} \
+    CHROMA_PERSIST_DIR=/data/chroma_db \
+    ANONYMIZED_TELEMETRY=False
+
+USER 0
+RUN mkdir -p /app /data && chown -R 1001:0 /app /data
+USER 1001
+WORKDIR /app
+
+# 1) CPU-only torch first (avoids multi-GB CUDA wheels), then the rest.
+#    pysqlite3-binary: UBI 9 ships sqlite 3.34, ChromaDB needs >= 3.35
+#    (src/backend/vector_store.py swaps it in automatically).
+COPY --chown=1001:0 requirements-backend.txt ./
+RUN pip install --index-url https://download.pytorch.org/whl/cpu torch && \
+    pip install -r requirements-backend.txt pysqlite3-binary
+
+# 2) Pre-download the embedding model into the image.
+RUN python -c "from sentence_transformers import SentenceTransformer as S; S('${EMBEDDING_MODEL}')"
+
+# 3) Application code and the demo documents.
+COPY --chown=1001:0 src/ ./src/
+COPY --chown=1001:0 scripts/ ./scripts/
+COPY --chown=1001:0 redteam/ ./redteam/
+COPY --chown=1001:0 data/ ./data/
+
+# Arbitrary-UID support: group 0 owns everything and gets the owner's permissions.
+USER 0
+RUN chgrp -R 0 /app /data && chmod -R g=u /app /data && chmod 1777 /tmp
+USER 1001
+
+# Runtime: never reach Hugging Face; the model is already in HF_HOME.
+ENV HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1
+
+EXPOSE 8080
+
+# Seed ChromaDB (idempotent) into the writable volume, then serve the API.
+CMD ["sh", "-c", "python scripts/seed_db.py && exec uvicorn src.backend.main:app --host 0.0.0.0 --port 8080"]

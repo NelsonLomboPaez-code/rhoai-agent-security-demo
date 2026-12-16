@@ -16,3 +16,6 @@ chroma_db/
 .vscode/
 .idea/
 .DS_Store
+
+# Kubernetes secret with real endpoint credentials (use secret.example.yaml as template)
+deploy/kustomize/secret.yaml

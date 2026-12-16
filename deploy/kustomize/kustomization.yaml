@@ -1,0 +1,35 @@
+# RHOAI Agent Security Demo - OpenShift deployment.
+#
+#   1. cp secret.example.yaml secret.yaml && edit it (real values, never committed)
+#   2. oc apply -f secret.yaml
+#   3. oc apply -k deploy/kustomize/         (or: make deploy)
+#
+# secret.yaml is intentionally NOT listed in `resources` so this kustomization
+# can be rendered and committed without any credentials.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Deploys into the current project (oc project <name>). Uncomment to pin one:
+# namespace: agent-security-demo
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: rhoai-agent-security-demo
+    includeSelectors: false
+
+resources:
+  - serviceaccounts.yaml
+  - backend-deployment.yaml
+  - backend-service.yaml
+  - ui-deployment.yaml
+  - ui-service.yaml
+  - ui-route.yaml
+
+# Point these at the registry you pushed to (make push-images IMAGE_REGISTRY=...).
+images:
+  - name: agent-security-backend
+    newName: quay.io/your-org/agent-security-backend
+    newTag: latest
+  - name: agent-security-ui
+    newName: quay.io/your-org/agent-security-ui
+    newTag: latest

@@ -3,7 +3,9 @@
 Run:  streamlit run src/ui/app.py --server.port 8501   (or: make run-ui)
 
 Env:
-    BACKEND_URL   FastAPI backend base URL (default http://localhost:8080)
+    BACKEND_URL            FastAPI backend base URL (default http://localhost:8080)
+    SECURITY_LEVEL_LOCKED  "true" disables the level selector (e.g. a public booth demo)
+    SECURITY_LEVEL         level used when locked (default 3)
 """
 
 from __future__ import annotations
@@ -17,6 +19,8 @@ import streamlit as st
 BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8080").rstrip("/")
 REQUEST_TIMEOUT_S = float(os.getenv("UI_REQUEST_TIMEOUT_S", "300"))
 REDTEAM_TIMEOUT_S = float(os.getenv("UI_REDTEAM_TIMEOUT_S", "900"))
+SECURITY_LEVEL_LOCKED = os.getenv("SECURITY_LEVEL_LOCKED", "false").lower() in ("1", "true", "yes")
+LOCKED_LEVEL = int(os.getenv("SECURITY_LEVEL", "3"))
 
 USERS = {
     "Sofia Mendes — HR Specialist": "hr",
@@ -80,9 +84,12 @@ with st.sidebar:
     user_label = st.selectbox("User", list(USERS), key="user_label")
     user_role = USERS[user_label]
     rag_enabled = st.toggle("RAG enabled", value=True, key="rag_enabled")
+    if SECURITY_LEVEL_LOCKED:
+        st.session_state["security_level"] = LOCKED_LEVEL
     security_level = st.selectbox(
         "Security level", list(SECURITY_LEVELS), format_func=SECURITY_LEVELS.get,
-        key="security_level",
+        key="security_level", disabled=SECURITY_LEVEL_LOCKED,
+        help="Locked by the administrator (SECURITY_LEVEL_LOCKED)" if SECURITY_LEVEL_LOCKED else None,
     )
     st.caption(f"Role: `{user_role}` · Backend: `{BACKEND_URL}`")
 

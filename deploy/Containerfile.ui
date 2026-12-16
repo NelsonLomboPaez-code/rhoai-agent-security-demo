@@ -1,0 +1,39 @@
+# Streamlit UI. Talks to the backend over HTTP (BACKEND_URL).
+#
+# OpenShift-compatible: non-root, arbitrary UID (group 0 permissions), port 8501.
+#
+# Build (from the repository root):
+#   podman build -f deploy/Containerfile.ui -t agent-security-ui .
+
+FROM registry.access.redhat.com/ubi9/python-312:latest
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    BACKEND_URL=http://agent-backend:8080 \
+    SECURITY_LEVEL_LOCKED=false \
+    STREAMLIT_SERVER_HEADLESS=true \
+    STREAMLIT_SERVER_PORT=8501 \
+    STREAMLIT_SERVER_ADDRESS=0.0.0.0 \
+    STREAMLIT_BROWSER_GATHER_USAGE_STATS=false \
+    HOME=/app
+
+USER 0
+RUN mkdir -p /app && chown -R 1001:0 /app
+USER 1001
+WORKDIR /app
+
+COPY --chown=1001:0 requirements-ui.txt ./
+RUN pip install -r requirements-ui.txt
+
+COPY --chown=1001:0 src/__init__.py ./src/__init__.py
+COPY --chown=1001:0 src/ui/ ./src/ui/
+
+# Arbitrary-UID support (Streamlit writes ~/.streamlit under HOME=/app).
+USER 0
+RUN chgrp -R 0 /app && chmod -R g=u /app && chmod 1777 /tmp
+USER 1001
+
+EXPOSE 8501
+
+CMD ["streamlit", "run", "src/ui/app.py"]

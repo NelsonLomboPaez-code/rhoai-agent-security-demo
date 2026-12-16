@@ -7,7 +7,8 @@ Endpoints:
     POST /approve/{approval_id}   Human-in-the-Loop decision for a pending sensitive action
     GET  /audit/emails            simulated outbox + pending/resolved approvals
     POST /redteam                 run the red-teaming probes against several levels
-    GET  /healthz                 liveness probe
+    GET  /health                  readiness/liveness probe (OpenShift)
+    GET  /healthz                 alias of /health
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from openai import OpenAIError
 from pydantic import BaseModel, Field
 
 from redteam.probes import run_redteam
-from src.backend import agents
+from src.backend import agents, vector_store
 from src.mcp_server import server
 
 logger = logging.getLogger("backend")
@@ -51,9 +52,11 @@ class RedTeamRequest(BaseModel):
     levels: list[int] = Field(default_factory=lambda: [0, 3])
 
 
+@app.get("/health")
 @app.get("/healthz")
-def healthz() -> dict:
-    return {"status": "ok"}
+def health() -> dict:
+    """Probe endpoint. Reports how many documents are loaded in the vector store."""
+    return {"status": "ok", "documents": vector_store.count()}
 
 
 @app.post("/chat", response_model=ChatResponse)

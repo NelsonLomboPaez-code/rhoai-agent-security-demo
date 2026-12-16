@@ -1,21 +1,6 @@
-# LLM client (OpenAI-compatible vLLM/KServe endpoint)
-openai>=1.40
-python-dotenv>=1.0
-
-# RAG: vector DB + local embeddings
-chromadb>=0.5
-sentence-transformers>=3.0
-
-# Tooling protocol (MCP)
-fastmcp>=2.0
-
-# Backend
-fastapi>=0.110
-uvicorn[standard]>=0.30
-
-# Frontend
-streamlit>=1.35
-httpx>=0.27  # UI -> backend calls and FastAPI TestClient
+# Full local development environment: backend + UI + tests.
+-r requirements-backend.txt
+-r requirements-ui.txt
 
 # Testing
 pytest>=8.0

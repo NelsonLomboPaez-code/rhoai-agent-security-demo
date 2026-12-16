@@ -13,14 +13,25 @@ Configuration (environment variables):
 
 from __future__ import annotations
 
+import sqlite3
+import sys
 import threading
 from typing import Any
 
-import chromadb
-from chromadb.config import Settings
-from sentence_transformers import SentenceTransformer
+# ChromaDB needs sqlite >= 3.35. Some base images (e.g. UBI 9 ships 3.34) are older:
+# there the container installs `pysqlite3-binary` and we swap it in transparently.
+if sqlite3.sqlite_version_info < (3, 35, 0):
+    try:
+        __import__("pysqlite3")
+        sys.modules["sqlite3"] = sys.modules.pop("pysqlite3")
+    except ImportError:  # chromadb raises a clear error on import below
+        pass
 
-from src.backend import config
+import chromadb  # noqa: E402
+from chromadb.config import Settings  # noqa: E402
+from sentence_transformers import SentenceTransformer  # noqa: E402
+
+from src.backend import config  # noqa: E402
 
 COLLECTION_NAME = "acme_docs"
 VALID_DEPTS = ("hr", "eng")

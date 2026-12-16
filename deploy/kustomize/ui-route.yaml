@@ -1,0 +1,18 @@
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: agent-ui
+  labels:
+    app.kubernetes.io/name: agent-ui
+  annotations:
+    # Streamlit keeps a websocket open and red-teaming runs take 1-2 minutes.
+    haproxy.router.openshift.io/timeout: 10m
+spec:
+  to:
+    kind: Service
+    name: agent-ui
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

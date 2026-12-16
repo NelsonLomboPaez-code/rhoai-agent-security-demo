@@ -1,0 +1,19 @@
+# Backend runtime dependencies (FastAPI + agents + MCP + RAG).
+# In the container, torch is installed first from the CPU-only index (see
+# deploy/Containerfile.backend) so sentence-transformers does not pull CUDA wheels.
+
+# LLM client (OpenAI-compatible vLLM/KServe endpoint)
+openai>=1.40
+python-dotenv>=1.0
+
+# RAG: vector DB + local embeddings
+chromadb>=0.5
+sentence-transformers>=3.0
+
+# Tooling protocol (MCP)
+fastmcp>=2.0
+
+# API
+fastapi>=0.110
+uvicorn[standard]>=0.30
+httpx>=0.27

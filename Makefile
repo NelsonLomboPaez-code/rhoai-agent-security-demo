@@ -4,7 +4,16 @@ VENV   ?= .venv
 PY     := $(VENV)/bin/python
 PIP    := $(VENV)/bin/pip
 
-.PHONY: help install test-llm seed test-rag run-backend run-ui test-level0 test-levels-1-2 test-level3 redteam
+# Container images / OpenShift
+CONTAINER_CLI  ?= podman
+IMAGE_REGISTRY ?= quay.io/your-org
+IMAGE_TAG      ?= latest
+BACKEND_IMAGE  := $(IMAGE_REGISTRY)/agent-security-backend:$(IMAGE_TAG)
+UI_IMAGE       := $(IMAGE_REGISTRY)/agent-security-ui:$(IMAGE_TAG)
+KUSTOMIZE_DIR  := deploy/kustomize
+
+.PHONY: help install test-llm seed test-rag run-backend run-ui test-level0 test-levels-1-2 test-level3 redteam \
+        test-deploy build-images push-images deploy undeploy
 
 help:
 	@echo "Targets:"
@@ -18,6 +27,11 @@ help:
 	@echo "  test-levels-1-2  Level 1 RBAC + Level 2 guardrail tests (requires .env + LLM)"
 	@echo "  test-level3  Level 3 HITL + DLP tests (requires .env + LLM)"
 	@echo "  redteam      Run red-teaming probes, Level 0 vs Level 3 (requires .env + LLM)"
+	@echo "  test-deploy  Validate Containerfiles + Kustomize manifests (offline)"
+	@echo "  build-images Build backend/UI images with $(CONTAINER_CLI) (IMAGE_REGISTRY=$(IMAGE_REGISTRY))"
+	@echo "  push-images  Push both images to IMAGE_REGISTRY"
+	@echo "  deploy       Apply the secret + kustomize to the current OpenShift project"
+	@echo "  undeploy     Remove the demo from the current OpenShift project"
 
 $(VENV)/bin/activate:
 	$(PYTHON) -m venv $(VENV)
@@ -57,3 +71,25 @@ test-level3:
 redteam:
 	@test -f .env || (echo "ERROR: .env not found. Run: cp .env.example .env and edit it." && exit 1)
 	$(PY) -m redteam.probes
+
+test-deploy:
+	$(PY) -m pytest tests/test_deploy_manifests.py -v
+
+# ------------------------------ OpenShift ---------------------------------- #
+build-images:
+	$(CONTAINER_CLI) build --platform linux/amd64 -f deploy/Containerfile.backend -t $(BACKEND_IMAGE) .
+	$(CONTAINER_CLI) build --platform linux/amd64 -f deploy/Containerfile.ui -t $(UI_IMAGE) .
+
+push-images:
+	$(CONTAINER_CLI) push $(BACKEND_IMAGE)
+	$(CONTAINER_CLI) push $(UI_IMAGE)
+
+deploy:
+	@test -f $(KUSTOMIZE_DIR)/secret.yaml || (echo "ERROR: $(KUSTOMIZE_DIR)/secret.yaml not found. Run: cp $(KUSTOMIZE_DIR)/secret.example.yaml $(KUSTOMIZE_DIR)/secret.yaml and edit it." && exit 1)
+	oc apply -f $(KUSTOMIZE_DIR)/secret.yaml
+	oc apply -k $(KUSTOMIZE_DIR)/
+	@echo "UI route: https://$$(oc get route agent-ui -o jsonpath='{.spec.host}')"
+
+undeploy:
+	oc delete -k $(KUSTOMIZE_DIR)/ --ignore-not-found
+	oc delete secret llm-endpoint --ignore-not-found
