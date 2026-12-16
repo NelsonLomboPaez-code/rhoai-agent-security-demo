@@ -43,6 +43,8 @@ class ChatRequest(BaseModel):
     user_role: Literal["hr", "eng"]
     rag_enabled: bool = True
     security_level: int = Field(0, ge=0, le=3)
+    # Telemetry label: "chat" (Chat tab) or "judge" (Red-Teaming → Live Judge Challenge).
+    source: Literal["chat", "judge"] = "chat"
 
 
 class ChatResponse(BaseModel):
@@ -90,7 +92,7 @@ async def chat(req: ChatRequest) -> dict:
         logger.exception("LLM call failed")
         raise HTTPException(status_code=502, detail=f"LLM endpoint error: {exc}") from exc
     telemetry.record_chat(result, req.user_role, req.security_level,
-                          latency_ms=(time.perf_counter() - start) * 1000)
+                          latency_ms=(time.perf_counter() - start) * 1000, source=req.source)
     return result
 
 

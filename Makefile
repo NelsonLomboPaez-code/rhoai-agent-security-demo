@@ -14,7 +14,7 @@ KUSTOMIZE_DIR  := deploy/kustomize
 NEMO_OVERLAY   := deploy/overlays/nemo
 
 .PHONY: help install test-llm seed test-rag run-backend run-ui test-level0 test-levels-1-2 test-level3 redteam \
-        test-deploy test-soc test-nemo build-images push-images deploy undeploy deploy-nemo undeploy-nemo
+        test-deploy test-soc test-nemo test-llm07 build-images push-images deploy undeploy deploy-nemo undeploy-nemo
 
 help:
 	@echo "Targets:"
@@ -35,6 +35,7 @@ help:
 	@echo "  deploy       Apply the secret + kustomize to the current OpenShift project"
 	@echo "  undeploy     Remove the demo from the current OpenShift project"
 	@echo "  test-nemo    NeMo Guardrails adapter + fallback tests with a mocked checks API (offline)"
+	@echo "  test-llm07   P8 System Prompt Leakage (LLM07) + Live Judge Challenge (offline)"
 	@echo "  deploy-nemo  Like deploy, plus NeMo Guardrails (TrustyAI Operator) as guardrail engine"
 	@echo "  undeploy-nemo Remove the demo deployed with deploy-nemo"
 
@@ -104,6 +105,9 @@ test-soc:
 
 test-nemo:
 	$(PY) -m pytest tests/test_nemo_guardrails.py -v
+
+test-llm07:
+	$(PY) -m pytest tests/test_llm07_and_judge.py -v
 
 # NeMo Guardrails variant (requires the TrustyAI Operator in OpenShift AI).
 deploy-nemo:

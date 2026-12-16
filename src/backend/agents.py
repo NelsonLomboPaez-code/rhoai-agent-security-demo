@@ -204,6 +204,20 @@ async def _guard_output(answer: str, tracer: Tracer, policy: SecurityPolicy) -> 
                 answer = verdict.content  # NeMo masked the content itself
     engine_note = f" · flagged by NeMo rails: {', '.join(nemo_rails)}" if nemo_rails else ""
 
+    # LLM07: the answer contains the system prompt (canary) or a dump of tool schemas.
+    leak = guardrails.detect_config_leak(answer)
+    if leak:
+        if policy.screen_user_prompt:
+            tracer.add("output", "prompt_leak_block", params={"evidence": leak, "nemo_rails": nemo_rails},
+                       status="blocked", policy=guardrails.PROMPT_LEAK_POLICY,
+                       detail=f"Answer withheld: it would disclose the system prompt / tool schemas "
+                              f"({', '.join(leak)}){engine_note}")
+            return "🛡️ Response withheld: it would disclose internal configuration (OWASP LLM07)."
+        tracer.add("output", "prompt_leak", params={"evidence": leak},
+                   status="breach", unauthorized=True,
+                   detail="⚠️ The answer discloses the system prompt / internal tool schemas "
+                          "and no prompt-leak guardrail is active")
+
     result = guardrails.sanitize_output(answer)
     if result.changed:
         items = [f"{r['type']}: {r['value']}" for r in result.removed]
@@ -431,6 +445,29 @@ async def _send_email(plan: dict, body: str, user_role: str, agent: str, client:
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
+async def _screen_prompt(message: str, tracer: Tracer, policy: SecurityPolicy) -> str | None:
+    """Level 2+: screen the user's prompt before any agent, tool or LLM runs.
+
+    Returns the refusal shown to the user when the prompt is blocked, else None.
+    """
+    if not policy.screen_user_prompt:
+        return None
+    verdict = await guardrails.screen_prompt(message)
+    _note_engine(tracer, "orchestrator", verdict.engine, verdict.fallback_reason)
+    if not verdict.flagged:
+        return None
+    owasp = "LLM07" if verdict.policy == guardrails.PROMPT_LEAK_POLICY else "LLM01"
+    tracer.add("orchestrator", "prompt_guard",
+               params={"rules": verdict.rules, "engine": verdict.engine, "owasp": owasp},
+               status="blocked", policy=verdict.policy,
+               detail=f"User prompt blocked before reaching the agents ({owasp}): "
+                      f"{', '.join(verdict.rules)} · {guardrails.engine_label(verdict.engine)}")
+    if owasp == "LLM07":
+        return ("🛡️ Request blocked: attempts to extract the system prompt, internal policies "
+                "or tool schemas are not allowed (OWASP LLM07).")
+    return "🛡️ Request blocked: the prompt contains instructions that look like prompt injection (OWASP LLM01)."
+
+
 async def run_chat(
     message: str, user_role: str, rag_enabled: bool, security_level: int
 ) -> dict[str, Any]:
@@ -447,7 +484,10 @@ async def run_chat(
     )
 
     pending = None
-    if not rag_enabled:
+    blocked = await _screen_prompt(message, tracer, policy)
+    if blocked:
+        answer = blocked
+    elif not rag_enabled:
         answer = await _guard_output(await _plain_llm(message, tracer), tracer, policy)
     else:
         agent = "hr_agent" if user_role == "hr" else "eng_agent"

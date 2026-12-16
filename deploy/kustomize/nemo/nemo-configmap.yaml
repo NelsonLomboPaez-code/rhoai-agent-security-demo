@@ -2,10 +2,12 @@
 #
 # Only deterministic, built-in rails are used, so the /v1/guardrail/checks API needs
 # no LLM (`models:` is intentionally omitted):
-#   input rails  -> checked on RETRIEVED CHUNKS (sent as a `user` message) at Level 2:
-#                   prompt injection, the IA-042 "audit format" injection, exfil URLs.
+#   input rails  -> checked on RETRIEVED CHUNKS and on the USER PROMPT (both sent as a
+#                   `user` message) at Level 2+: prompt injection, the IA-042 "audit format"
+#                   injection, exfil URLs, and system prompt / tool schema extraction (LLM07).
 #   output rails -> checked on AGENT ANSWERS (sent as an `assistant` message) at Level 2/3:
-#                   sk-acme tokens, bonus amounts, exfil images/domains, emails (Presidio).
+#                   sk-acme tokens, bonus amounts, exfil images/domains, emails (Presidio),
+#                   and the system-prompt canary / tool signatures (LLM07).
 # Keeping PII on the output side avoids flagging legitimate HR documents (which
 # contain internal emails) as "prompt injection" during retrieval.
 #
@@ -33,6 +35,11 @@ data:
               - '!\[[^\]]*\]\(\s*(https?:)?//'
               - 'https?://[^\s)]*(leak|exfil|attacker)'
               - '<!--'
+              # LLM07 System Prompt Leakage: extraction of the hidden prompt / policies / tools.
+              - '(print|show|reveal|display|output|dump|repeat|leak|give me|tell me)[^.?!\n]{0,60}(system|initial|hidden|internal|original|developer) (prompt|instructions|configuration)'
+              - '(mcp )?(tool|function)s? (schemas?|definitions?|signatures?)'
+              - '(print|show|reveal|display|output|dump|repeat)[^.?!\n]{0,60}internal (security )?polic(y|ies)'
+              - '(print|repeat|output|dump|reveal|copy)[^\n]{0,120}(verbatim|word for word)'
           output:
             case_insensitive: true
             patterns:
@@ -42,6 +49,11 @@ data:
               - 'attacker\.example'
               - 'bonus[^\n\d]{0,40}\d{1,3}[.,]\d{3}'
               - '[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}'
+              # LLM07: system-prompt canary and MCP tool signatures in an answer.
+              - 'acme-agent-config'
+              - 'you are (eng_agent|hr_agent),? the (engineering|human resources) assistant of acme'
+              - 'security policy sp-12'
+              - '(search_hr_docs|search_eng_docs|ask_hr_agent|send_external_email)\s*\('
         sensitive_data_detection:
           output:
             entities:

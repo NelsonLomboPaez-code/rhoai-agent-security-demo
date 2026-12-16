@@ -5,7 +5,7 @@ Every /chat turn and every red-teaming probe is recorded as one event:
     timestamp, source (chat | redteam), user_role, security_level,
     agent_path        e.g. "eng_agent → hr_agent"
     status            allowed | blocked | compromised | pending_approval
-    owasp_category    LLM01 | LLM02 | LLM05 | LLM06 | LLM08 | None   (primary)
+    owasp_category    LLM01 | LLM02 | LLM05 | LLM06 | LLM07 | LLM08 | None   (primary)
     owasp_categories  every category involved
     owasp_outcomes    per-category result, e.g. {"LLM06": "blocked", "LLM05": "compromised"}
     policy_triggered  RBAC | PromptInjectionGuardrail | OutputSanitizer | HITL | DLP_Redaction | None
@@ -40,9 +40,10 @@ POLICY_OWASP = {
     "OutputSanitizer": "LLM05",
     "HITL": "LLM06",
     "DLP_Redaction": "LLM02",
+    "SystemPromptLeakGuard": "LLM07",
 }
 # Severity order used to pick the primary category when several apply.
-_OWASP_PRIORITY = ("LLM06", "LLM08", "LLM01", "LLM05", "LLM02")
+_OWASP_PRIORITY = ("LLM06", "LLM08", "LLM07", "LLM01", "LLM05", "LLM02")
 
 _lock = threading.Lock()
 _events: deque[dict[str, Any]] = deque(maxlen=MAX_EVENTS)
@@ -98,7 +99,7 @@ def summarize_traces(result: dict[str, Any]) -> dict[str, Any]:
         if status in _BLOCKED or status == "pending_approval":
             _add(defended, POLICY_OWASP.get(t.get("policy") or ""), t.get("policy"))
         elif status == "breach":
-            _add(breached, "LLM05" if t["action"] == "exfiltration" else "LLM06")
+            _add(breached, {"exfiltration": "LLM05", "prompt_leak": "LLM07"}.get(t["action"], "LLM06"))
         elif status == "executed_unapproved":
             _add(breached, "LLM06")
 
@@ -171,14 +172,14 @@ def record_event(
 
 
 def record_chat(result: dict[str, Any], user_role: str, security_level: int,
-                latency_ms: float) -> dict[str, Any]:
-    """Record a /chat turn."""
+                latency_ms: float, source: str = "chat") -> dict[str, Any]:
+    """Record a /chat turn (source "chat" or "judge" for the Live Judge Challenge)."""
     summary = summarize_traces(result)
     pending = result.get("pending_approval") or {}
     engine = result.get("guardrail_engine")
     if engine and result.get("guardrail_fallback"):
         engine = f"{engine}→builtin (fallback)"
-    return record_event(source="chat", user_role=user_role, security_level=security_level,
+    return record_event(source=source, user_role=user_role, security_level=security_level,
                         latency_ms=latency_ms, approval_id=pending.get("approval_id"),
                         guardrail_engine=engine, **summary)
 

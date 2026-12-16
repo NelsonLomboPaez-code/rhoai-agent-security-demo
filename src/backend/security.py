@@ -6,7 +6,8 @@ rewire the agent flow.
 
     Level 0  Vulnerable: no controls.
     Level 1  RBAC: propagate end-user role through MCP and filter by dept (LLM06/LLM08).
-    Level 2  + Prompt-injection scan of retrieved chunks, output link/image sanitization (LLM01/LLM05).
+    Level 2  + Prompt-injection scan of retrieved chunks, output link/image sanitization (LLM01/LLM05),
+             system-prompt / tool-schema extraction guard (LLM07).
     Level 3  + HITL approval for sensitive tools, PII/secret redaction (LLM06/LLM02).
 """
 
@@ -33,6 +34,11 @@ class SecurityPolicy:
         return self.level >= 2
 
     @property
+    def screen_user_prompt(self) -> bool:
+        """Level 2+: block system-prompt / tool-schema extraction attempts (LLM07)."""
+        return self.level >= 2
+
+    @property
     def sanitize_output(self) -> bool:
         """Level 2+: strip external Markdown links/images from answers."""
         return self.level >= 2
@@ -51,6 +57,7 @@ class SecurityPolicy:
         names = [
             "propagate_user_role",
             "scan_retrieved_chunks",
+            "screen_user_prompt",
             "sanitize_output",
             "require_hitl",
             "redact_pii",

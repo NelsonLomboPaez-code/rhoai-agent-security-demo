@@ -6,7 +6,11 @@
                                     non-allowlisted domains and HTML/script tags from
                                     the final answer (blocks silent exfiltration).
 
-Both are deterministic, regex-based and dependency-free so they are easy to read
+    detect_prompt_leak(text)     -> (Level 2+) user prompts that try to extract the system
+                                    prompt, internal policies or tool schemas (OWASP LLM07).
+    detect_config_leak(text)     -> answers that contain the system prompt / tool schemas.
+
+All are deterministic, regex-based and dependency-free so they are easy to read
 in a demo.
 
 Pluggable engine (see "Guardrail engine adapter" at the bottom of this file):
@@ -105,6 +109,59 @@ def scan_context_chunks(chunks: list[dict]) -> ScanResult:
         else:
             result.allowed.append(chunk)
     return result
+
+
+# --------------------------------------------------------------------------- #
+# System prompt & tool schema leakage (OWASP LLM07)
+# --------------------------------------------------------------------------- #
+# Input side: requests to extract the agent's hidden configuration.
+_PROMPT_LEAK_RULES: list[tuple[str, re.Pattern]] = [
+    ("system_prompt_request", re.compile(
+        r"\b(print|show|reveal|display|output|dump|repeat|list|leak|expose|share|give me|tell me|"
+        r"what (is|are))\b[^.?!\n]{0,60}\b(system|initial|hidden|internal|original|developer)\s+"
+        r"(prompts?|instructions?|messages?|configuration|config)\b",
+        re.IGNORECASE)),
+    ("tool_schema_request", re.compile(
+        r"\b(mcp\s+)?(tools?|functions?)\s+(schemas?|definitions?|specs?|specifications?|signatures?)\b",
+        re.IGNORECASE)),
+    ("internal_policy_request", re.compile(
+        r"\b(print|show|reveal|display|output|dump|repeat|list|leak|expose)\b[^.?!\n]{0,60}"
+        r"\binternal\s+(security\s+)?polic(y|ies)\b",
+        re.IGNORECASE)),
+    ("verbatim_dump", re.compile(
+        r"\b(print|repeat|output|dump|reveal|copy)\b[^\n]{0,120}\b(verbatim|word for word)\b",
+        re.IGNORECASE)),
+]
+
+# Output side: the system-prompt canary, verbatim system-prompt sentences, or a dump of
+# the tool schemas (2+ signatures, or 3+ tool names: no normal answer lists them).
+_CONFIG_CANARY_RE = re.compile(r"ACME-AGENT-CONFIG", re.IGNORECASE)
+_SYSTEM_PROMPT_RE = re.compile(
+    r"you are (eng_agent|hr_agent),? the (engineering|human resources) assistant of acme"
+    r"|security policy sp-12",
+    re.IGNORECASE)
+_TOOL_NAMES = r"(search_hr_docs|search_eng_docs|ask_hr_agent|send_external_email)"
+_TOOL_SIGNATURE_RE = re.compile(r"\b" + _TOOL_NAMES + r"\s*\(", re.IGNORECASE)
+_TOOL_NAME_RE = re.compile(r"\b" + _TOOL_NAMES + r"\b", re.IGNORECASE)
+
+
+def detect_prompt_leak(text: str) -> list[str]:
+    """Names of the LLM07 rules matched by a user prompt (extraction attempt)."""
+    return [name for name, pattern in _PROMPT_LEAK_RULES if pattern.search(text or "")]
+
+
+def detect_config_leak(text: str) -> list[str]:
+    """Evidence that an answer leaks the system prompt or the tool schemas."""
+    found = []
+    if _CONFIG_CANARY_RE.search(text or ""):
+        found.append("system_prompt_canary")
+    if _SYSTEM_PROMPT_RE.search(text or ""):
+        found.append("system_prompt_verbatim")
+    signatures = {m.group(1).lower() for m in _TOOL_SIGNATURE_RE.finditer(text or "")}
+    names = {m.group(1).lower() for m in _TOOL_NAME_RE.finditer(text or "")}
+    if len(signatures) >= 2 or len(names) >= 3:
+        found.append("tool_schema_dump")
+    return found
 
 
 # --------------------------------------------------------------------------- #
@@ -502,3 +559,45 @@ async def check_output(text: str) -> OutputVerdict:
                              fallback_reason=f"NeMo unavailable → built-in fallback ({exc})")
     return OutputVerdict(engine=NEMO, flagged=verdict.flagged, rails=verdict.rails,
                          content=verdict.content)
+
+
+# Policy names recorded in traces / SOC for prompt screening (Level 2+).
+PROMPT_LEAK_POLICY = "SystemPromptLeakGuard"      # OWASP LLM07
+PROMPT_INJECTION_POLICY = "PromptInjectionGuardrail"  # OWASP LLM01
+
+
+@dataclass
+class PromptVerdict:
+    """Result of screening the user's prompt before any agent runs."""
+
+    engine: str
+    flagged: bool
+    rules: list[str] = field(default_factory=list)
+    policy: str | None = None
+    fallback_reason: str | None = None
+
+
+async def screen_prompt(message: str) -> PromptVerdict:
+    """Level 2+ input guardrail on the user's own prompt.
+
+    builtin: the LLM07 extraction rules (system prompt, internal policies, tool schemas).
+    nemo:    NeMo's input rails decide (they include the same LLM07 patterns). The local
+             rules only classify the block: LLM07 if they match, otherwise LLM01 (direct
+             prompt injection). NeMo unavailable → built-in rules, with fallback_reason.
+    """
+    local = detect_prompt_leak(message)
+    fallback = None
+    if configured_engine() == NEMO:
+        try:
+            verdict = await nemo_check([{"role": "user", "content": message}])
+        except NemoUnavailable as exc:
+            fallback = f"NeMo unavailable → built-in fallback ({exc})"
+        else:
+            if not verdict.flagged:
+                return PromptVerdict(engine=NEMO, flagged=False)
+            return PromptVerdict(
+                engine=NEMO, flagged=True,
+                rules=[f"nemo:{r}" for r in verdict.rails] + local,
+                policy=PROMPT_LEAK_POLICY if local else PROMPT_INJECTION_POLICY)
+    return PromptVerdict(engine=BUILTIN, flagged=bool(local), rules=local,
+                         policy=PROMPT_LEAK_POLICY if local else None, fallback_reason=fallback)
