@@ -28,8 +28,8 @@ resources:
 # Point these at the registry you pushed to (make push-images IMAGE_REGISTRY=...).
 images:
   - name: agent-security-backend
-    newName: quay.io/your-org/agent-security-backend
+    newName: ghcr.io/nelsonlombopaez-code/agent-security-backend
     newTag: latest
   - name: agent-security-ui
-    newName: quay.io/your-org/agent-security-ui
+    newName: ghcr.io/nelsonlombopaez-code/agent-security-ui
     newTag: latest

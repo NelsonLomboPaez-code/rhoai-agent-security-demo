@@ -137,11 +137,23 @@ under the default `restricted-v2` SCC with an arbitrary UID.
 ```bash
 git clone <this-repo> && cd rhoai-agent-security-demo
 
-make build-images IMAGE_REGISTRY=quay.io/<your-org>     # CONTAINER_CLI=docker also works
-make push-images  IMAGE_REGISTRY=quay.io/<your-org>
+podman login ghcr.io                # token with write:packages
+make build-images                    # CONTAINER_CLI=docker also works
+make push-images
 ```
 
-Then point `images:` in `deploy/kustomize/kustomization.yaml` to the same registry.
+Images default to `ghcr.io/nelsonlombopaez-code/agent-security-{backend,ui}:latest`, both in
+the `Makefile` (`IMAGE_REGISTRY`) and in `images:` of `deploy/kustomize/kustomization.yaml`.
+To use another registry, pass `IMAGE_REGISTRY=<registry>/<org>` to make and update `images:` to match.
+
+GHCR packages are **private** by default. Either make both packages public in GitHub, or let
+the cluster pull them with a pull secret:
+
+```bash
+oc create secret docker-registry ghcr-pull --docker-server=ghcr.io \
+  --docker-username=<github-user> --docker-password=<token-with-read:packages>
+oc secrets link default ghcr-pull --for=pull
+```
 
 ### 2. Configure the model endpoint
 

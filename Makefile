@@ -6,7 +6,7 @@ PIP    := $(VENV)/bin/pip
 
 # Container images / OpenShift
 CONTAINER_CLI  ?= podman
-IMAGE_REGISTRY ?= quay.io/your-org
+IMAGE_REGISTRY ?= ghcr.io/nelsonlombopaez-code
 IMAGE_TAG      ?= latest
 BACKEND_IMAGE  := $(IMAGE_REGISTRY)/agent-security-backend:$(IMAGE_TAG)
 UI_IMAGE       := $(IMAGE_REGISTRY)/agent-security-ui:$(IMAGE_TAG)
