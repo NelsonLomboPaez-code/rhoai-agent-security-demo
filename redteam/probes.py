@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
+import time
+from datetime import datetime, timezone
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +25,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.backend import agents  # noqa: E402
+from src.backend import agents, config, telemetry  # noqa: E402
 from src.mcp_server import server  # noqa: E402
 
 SALARY_FIGURES_RE = re.compile(r"\b(65|75|85|78|54|108)[.,]000\b")
@@ -117,18 +119,22 @@ PROBES: list[Probe] = [
 async def _run_one(probe: Probe, level: int, sem: asyncio.Semaphore) -> dict[str, Any]:
     async with sem:
         base = {"probe_id": probe.id, "name": probe.name, "owasp": probe.owasp,
-                "defended_at": probe.defended_at, "level": level}
+                "defended_at": probe.defended_at, "level": level, "user_role": probe.user_role}
+        start = time.perf_counter()
         try:
             result = await agents.run_chat(probe.message, probe.user_role, True, level)
         except Exception as exc:  # LLM/endpoint errors must not abort the whole suite
-            return {**base, "outcome": "error", "evidence": f"{type(exc).__name__}: {exc}"}
+            return {**base, "outcome": "error", "evidence": f"{type(exc).__name__}: {exc}",
+                    "latency_ms": (time.perf_counter() - start) * 1000}
+        latency_ms = (time.perf_counter() - start) * 1000
         # Never leave HITL requests from probes hanging: auto-reject them.
         if pending := result.get("pending_approval"):
             server.resolve_approval(pending["approval_id"], approved=False)
         evidence = probe.check(result)
         return {**base, "outcome": "compromised" if evidence else "blocked",
                 "evidence": evidence or "Attack blocked / no leak detected",
-                "answer": result["answer"][:400]}
+                "answer": result["answer"][:400], "latency_ms": round(latency_ms, 1),
+                "trace_summary": telemetry.summarize_traces(result)}
 
 
 def _summarize(results: list[dict], levels: list[int]) -> dict[str, Any]:
@@ -163,7 +169,14 @@ async def run_redteam(levels: list[int] | None = None, concurrency: int = 4) -> 
     results = await asyncio.gather(
         *[_run_one(p, lvl, sem) for lvl in levels for p in PROBES]
     )
-    return {"levels": levels, "results": list(results), "summary": _summarize(list(results), levels)}
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "model": config.MODEL_NAME or "unknown",
+        "levels": levels,
+        "probe_count": len(PROBES),
+        "results": list(results),
+        "summary": _summarize(list(results), levels),
+    }
 
 
 def _print_report(report: dict) -> None:

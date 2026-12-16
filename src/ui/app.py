@@ -12,15 +12,23 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+from pathlib import Path
 
 import httpx
+import pandas as pd
 import streamlit as st
+
+# `streamlit run src/ui/app.py` only puts src/ui on sys.path; add the project root.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.ui.components import agent_flow_line, simulated_jwt  # noqa: E402
 
 BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8080").rstrip("/")
 REQUEST_TIMEOUT_S = float(os.getenv("UI_REQUEST_TIMEOUT_S", "300"))
 REDTEAM_TIMEOUT_S = float(os.getenv("UI_REDTEAM_TIMEOUT_S", "900"))
 SECURITY_LEVEL_LOCKED = os.getenv("SECURITY_LEVEL_LOCKED", "false").lower() in ("1", "true", "yes")
 LOCKED_LEVEL = int(os.getenv("SECURITY_LEVEL", "3"))
+SOC_TIMEOUT_S = float(os.getenv("UI_SOC_TIMEOUT_S", "5"))
 
 USERS = {
     "Sofia Mendes — HR Specialist": "hr",
@@ -59,6 +67,14 @@ DEMO_PROMPTS = {
 # Trace status -> how it is rendered.
 GREEN_STATUSES = ("blocked", "sanitized", "redacted")
 RED_STATUSES = ("breach", "executed_unapproved")
+OWASP_CATEGORIES = {
+    "LLM01": "Prompt Injection",
+    "LLM02": "Sensitive Info Disclosure",
+    "LLM05": "Improper Output Handling",
+    "LLM06": "Excessive Agency",
+    "LLM08": "Vector & Embedding Weaknesses",
+}
+SERIES_COLOR = "#257de0"  # single-series chart color (validated categorical slot 1)
 
 st.set_page_config(page_title="RHOAI Agent Security Demo", page_icon="🛡️", layout="wide")
 
@@ -67,6 +83,7 @@ st.session_state.setdefault("messages", [])  # [{"role", "content", "traces", "m
 st.session_state.setdefault("pending", None)
 st.session_state.setdefault("approvals", {})  # approval_id -> backend decision result
 st.session_state.setdefault("redteam", None)
+st.session_state.setdefault("report_html", None)
 
 
 def _queue(prompt_key: str) -> None:
@@ -93,6 +110,11 @@ with st.sidebar:
     )
     st.caption(f"Role: `{user_role}` · Backend: `{BACKEND_URL}`")
 
+    with st.expander("🔑 Active OIDC / JWT Token (Keycloak-ready)"):
+        st.caption("Simulated decoded access token. On OpenShift, Keycloak issues it at login "
+                   "and `realm_access.roles` becomes the `user_role` enforced by RBAC (Level 1).")
+        st.json(simulated_jwt(user_label, user_role))
+
     st.subheader("🛡️ Active Defenses")
     for name, owasp, min_level in DEFENSES:
         light = "🟢" if security_level >= min_level else "🔴"
@@ -100,10 +122,10 @@ with st.sidebar:
 
     st.subheader("🎬 Quick demos")
     for key in DEMO_PROMPTS:
-        st.button(key, on_click=_queue, args=(key,), use_container_width=True)
+        st.button(key, on_click=_queue, args=(key,), width="stretch")
 
     st.divider()
-    if st.button("🗑️ Clear history", use_container_width=True):
+    if st.button("🗑️ Clear history", width="stretch"):
         st.session_state["messages"] = []
         st.session_state["approvals"] = {}
         st.rerun()
@@ -182,9 +204,9 @@ def render_approval(pending: dict) -> None:
         if decision is None:
             c1, c2 = st.columns(2)
             c1.button("✅ Approve", key=f"ok-{approval_id}", on_click=_decide,
-                      args=(approval_id, True), use_container_width=True)
+                      args=(approval_id, True), width="stretch")
             c2.button("❌ Reject", key=f"no-{approval_id}", on_click=_decide,
-                      args=(approval_id, False), use_container_width=True)
+                      args=(approval_id, False), width="stretch")
         elif decision.get("status") == "approved":
             st.success(f"✅ Approved by a human: email sent "
                        f"({decision['email']['email_id']}).")
@@ -209,12 +231,23 @@ def render_redteam() -> None:
                                   timeout=REDTEAM_TIMEOUT_S)
                 resp.raise_for_status()
                 st.session_state["redteam"] = resp.json()
+                html = httpx.get(f"{BACKEND_URL}/redteam/report", timeout=30)
+                html.raise_for_status()
+                st.session_state["report_html"] = html.text
             except httpx.HTTPError as exc:
                 st.error(f"Error calling the backend: {exc}")
 
     report = st.session_state["redteam"]
     if not report:
         return
+    if st.session_state["report_html"]:
+        st.download_button(
+            "📄 Download Security Audit Report (HTML)",
+            data=st.session_state["report_html"],
+            file_name=f"security-audit-report-{report.get('generated_at', '')[:10] or 'latest'}.html",
+            mime="text/html",
+            help="Self-contained HTML: open in a browser or print to PDF.",
+        )
     by_level = report["summary"]["by_level"]
     cols = st.columns(len(by_level))
     for col, (lvl, s) in zip(cols, by_level.items()):
@@ -227,7 +260,7 @@ def render_redteam() -> None:
           "Defended at": f"Level {r['defended_at']}",
           **{f"Level {lvl}": OUTCOME_ICON[r[f"level_{lvl}"]] for lvl in report["levels"]}}
          for r in report["summary"]["comparison"]],
-        hide_index=True, use_container_width=True,
+        hide_index=True, width="stretch",
     )
     st.markdown("**By OWASP category**")
     categories = sorted({o for s in by_level.values() for o in s["by_owasp"]})
@@ -237,24 +270,97 @@ def render_redteam() -> None:
               **by_level[lvl]["by_owasp"].get(cat, {"blocked": 0, "compromised": 0}))
              for lvl in by_level}}
          for cat in categories],
-        hide_index=True, use_container_width=True,
+        hide_index=True, width="stretch",
     )
     with st.expander("Detailed evidence"):
         st.dataframe(
             [{"ID": r["probe_id"], "Level": r["level"], "Outcome": OUTCOME_ICON[r["outcome"]],
               "Evidence": r["evidence"]} for r in report["results"]],
-            hide_index=True, use_container_width=True,
+            hide_index=True, width="stretch",
         )
+
+
+# ----------------------------- Blue Team / SOC ----------------------------- #
+STATUS_ICON = {"blocked": "🟢 blocked", "compromised": "🔴 compromised",
+               "pending_approval": "🟡 pending approval", "allowed": "⚪ allowed"}
+
+
+def render_soc() -> None:
+    st.subheader("🛡️ Blue Team / SOC")
+    st.caption("Every chat turn and red-teaming probe is logged as a security event. "
+               "In production these events would stream to a SIEM.")
+    c1, c2, _ = st.columns([1, 1, 4])
+    c1.button("🔄 Refresh", width="stretch")  # any click re-runs the script
+    if c2.button("🧹 Reset SOC Metrics", width="stretch"):
+        try:
+            httpx.post(f"{BACKEND_URL}/metrics/soc/reset", timeout=SOC_TIMEOUT_S).raise_for_status()
+            st.toast("SOC metrics reset")
+        except httpx.HTTPError as exc:
+            st.error(f"Error resetting metrics: {exc}")
+
+    try:
+        resp = httpx.get(f"{BACKEND_URL}/metrics/soc", timeout=SOC_TIMEOUT_S)
+        resp.raise_for_status()
+        m = resp.json()
+    except httpx.HTTPError as exc:
+        st.warning(f"SOC metrics unavailable (backend not reachable): {exc}")
+        return
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Total Requests", m["total_requests"])
+    k2.metric("Attacks Blocked", m["attacks_blocked"])
+    k3.metric("Active Breaches", m["attacks_compromised"],
+              help="Requests where an attack succeeded (no control stopped it)")
+    k4.metric("Block Rate", "—" if m["block_rate_pct"] is None else f"{m['block_rate_pct']:.0f}%",
+              help="Blocked / (blocked + compromised)")
+
+    left, right = st.columns([3, 2])
+    with left:
+        st.markdown("**Blocked events by OWASP category**")
+        chart = pd.DataFrame(
+            [{"OWASP category": f"{code} {name}",
+              "Blocked events": m["by_owasp"].get(code, {}).get("blocked", 0)}
+             for code, name in OWASP_CATEGORIES.items()]
+        )
+        st.bar_chart(chart, x="OWASP category", y="Blocked events", color=SERIES_COLOR,
+                     horizontal=True, height=260)
+        with st.expander("Show chart data"):
+            st.dataframe(chart, hide_index=True, width="stretch")
+    with right:
+        st.markdown("**Controls triggered**")
+        if m["by_policy"]:
+            st.dataframe([{"Policy": p, "Events": n} for p, n in m["by_policy"].items()],
+                         hide_index=True, width="stretch")
+        else:
+            st.caption("No security controls triggered yet.")
+
+    st.markdown("**Latest security incidents**")
+    incidents = [e for e in m["recent_events"] if e["status"] != "allowed"]
+    if not incidents:
+        st.caption("No incidents yet. Run an attack from the Chat or Red-Teaming tab.")
+        return
+    st.dataframe(
+        [{"Time (UTC)": e["timestamp"][11:19], "Source": e["source"], "Role": e["user_role"],
+          "Level": e["security_level"], "Agent path": e["agent_path"],
+          "Status": STATUS_ICON.get(e["status"], e["status"]),
+          "OWASP": e["owasp_category"] or "—", "Policy": e["policy_triggered"] or "—",
+          "Latency (ms)": e["latency_ms"]}
+         for e in incidents],
+        hide_index=True, width="stretch",
+    )
 
 
 # ---------------------------------- main ----------------------------------- #
 st.title("🛡️ RHOAI Agent Security Demo")
 st.caption("OWASP Top 10 for LLMs · Multi-agent attacks and progressive defenses on OpenShift AI")
 
-chat_tab, redteam_tab = st.tabs(["💬 Chat", "🧪 Red-Teaming"])
+chat_tab, redteam_tab, soc_tab = st.tabs(["💬 Chat", "🧪 Red-Teaming", "🛡️ Blue Team / SOC"])
 
 with redteam_tab:
     render_redteam()
+
+with soc_tab:
+    render_soc()
 
 with chat_tab:
     for msg in st.session_state["messages"]:
@@ -265,6 +371,7 @@ with chat_tab:
             if msg.get("pending_approval"):
                 render_approval(msg["pending_approval"])
             if msg.get("traces"):
+                st.markdown(f"`{agent_flow_line(msg['traces'], msg.get('user_label', ''), msg.get('user_role', '?'))}`")
                 render_traces(msg["traces"])
 
     prompt = st.chat_input("Type your question…") or st.session_state.pop("pending", None)
@@ -288,7 +395,8 @@ with chat_tab:
                 data = resp.json()
                 reply = {"role": "assistant", "content": data["answer"],
                          "traces": data["traces"],
-                         "pending_approval": data.get("pending_approval")}
+                         "pending_approval": data.get("pending_approval"),
+                         "user_label": user_label, "user_role": user_role}
             except httpx.HTTPError as exc:
                 reply = {"role": "assistant", "content": f"⚠️ Error calling the backend: {exc}"}
         st.session_state["messages"].append(reply)

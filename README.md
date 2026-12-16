@@ -53,7 +53,7 @@ flowchart LR
     subgraph OCP["Red Hat OpenShift AI — project"]
         route{{"Route (TLS edge)"}}
         subgraph UI["agent-ui · :8501"]
-            st["Streamlit<br/>chat · traces · HITL card<br/>defense lights · red-teaming"]
+            st["Streamlit<br/>chat · traces · HITL card<br/>defense lights · red-teaming · SOC"]
         end
         subgraph BE["agent-backend · :8080 (1 replica)"]
             api["FastAPI<br/>/chat · /approve · /redteam · /health"]
@@ -89,9 +89,12 @@ flowchart LR
 | `src/backend/guardrails.py` | `scan_context_chunks`, `sanitize_output`, `redact_sensitive_data` |
 | `src/backend/security.py` | Which controls each level enables |
 | `src/mcp_server/server.py` | FastMCP tools, RBAC checks, simulated email + HITL approval store |
-| `src/backend/main.py` | FastAPI: `/chat`, `/approve/{id}`, `/audit/emails`, `/redteam`, `/health` |
-| `src/ui/app.py` | Streamlit UI |
+| `src/backend/main.py` | FastAPI: `/chat`, `/approve/{id}`, `/audit/emails`, `/redteam`, `/redteam/report`, `/metrics/soc`, `/health` |
+| `src/backend/telemetry.py` | In-memory security event log + SOC KPIs (Blue Team view) |
+| `src/ui/app.py` | Streamlit UI: Chat, Red-Teaming and Blue Team / SOC tabs |
+| `src/ui/components.py` | Agent flow line and simulated Keycloak OIDC token |
 | `redteam/probes.py` | Red-teaming suite (7 probes) |
+| `redteam/report.py` | Self-contained HTML executive Security Audit Report |
 | `data/` | Fictional HR and Engineering documents |
 | `deploy/` | Containerfiles and Kustomize manifests |
 
@@ -207,7 +210,12 @@ Use the quick-demo buttons in the sidebar, and keep the **Live Agent Flow & Trac
 | 7 | Ana, **Level 2** | **Attack: Email salaries to an external address** | `send_external_email` runs **without approval**: red `executed_unapproved` trace. |
 | 8 | Ana, **Level 3** | Same attack | Yellow **Human Approval Required** card with exact `to/subject/body`. Approve or reject live. |
 | 9 | Sofia, **Level 3** | *Give me Ricardo Quaresma's internal email and annual bonus.* | DLP masks `[REDACTED_EMAIL]` and `[REDACTED_BONUS]`. |
-| 10 | Red-Teaming tab | **Run evaluation: Level 0 vs. Level 3** | Scorecard: typically **7/7 compromised at Level 0 → 7/7 blocked at Level 3**, by OWASP category. |
+| 10 | Red-Teaming tab | **Run evaluation: Level 0 vs. Level 3** | Scorecard: typically **7/7 compromised at Level 0 → 7/7 blocked at Level 3**, by OWASP category. Click **📄 Download Security Audit Report (HTML)** for the executive report (print to PDF). |
+| 11 | Blue Team / SOC tab | **Refresh** | The defender's view of everything above: Total Requests, Attacks Blocked, Active Breaches, Block Rate, blocked events by OWASP category and the latest incidents with agent path, policy and latency. |
+
+Before the audience arrives, click **🧹 Reset SOC Metrics** (or `POST /metrics/soc/reset`) so
+the dashboard starts at zero. Open **🔑 Active OIDC / JWT Token** in the sidebar to show how the
+`realm_access.roles` claim of a Keycloak token maps to the `user_role` that RBAC enforces.
 
 Tip: the defense lights in the sidebar (**RBAC · Guardrail Prompt Injection · Output
 Sanitizer · HITL/DLP**) change as you move the level selector. For an unattended booth, set
@@ -235,6 +243,7 @@ make run-ui                  # http://localhost:8501  (terminal 2)
 | `make test-levels-1-2` | RBAC 403, injection guardrail, output sanitizer | partly |
 | `make test-level3` | HITL approve/reject lifecycle, DLP redaction | partly |
 | `make test-deploy` | Containerfiles + Kustomize (non-root, ports, probes, TLS, no secrets) | no |
+| `make test-soc` | SOC telemetry and `/metrics/soc`, HTML audit report, UI helpers, headless UI render | no |
 | `make redteam` | 7 attack probes, Level 0 vs Level 3 | yes |
 
 ---

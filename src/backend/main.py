@@ -7,6 +7,9 @@ Endpoints:
     POST /approve/{approval_id}   Human-in-the-Loop decision for a pending sensitive action
     GET  /audit/emails            simulated outbox + pending/resolved approvals
     POST /redteam                 run the red-teaming probes against several levels
+    GET  /redteam/report          executive HTML report of the last red-teaming run
+    GET  /metrics/soc             Blue Team / SOC KPIs and latest security events
+    POST /metrics/soc/reset       clear the SOC event log (before a demo)
     GET  /health                  readiness/liveness probe (OpenShift)
     GET  /healthz                 alias of /health
 """
@@ -14,19 +17,25 @@ Endpoints:
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse
 from openai import OpenAIError
 from pydantic import BaseModel, Field
 
 from redteam.probes import run_redteam
-from src.backend import agents, vector_store
+from redteam.report import render_html
+from src.backend import agents, telemetry, vector_store
 from src.mcp_server import server
 
 logger = logging.getLogger("backend")
 
-app = FastAPI(title="RHOAI Agent Security Demo", version="0.5.0")
+app = FastAPI(title="RHOAI Agent Security Demo", version="0.6.0")
+
+# Last red-teaming report, kept for GET /redteam/report (single replica, in memory).
+_last_redteam: dict[str, Any] | None = None
 
 
 class ChatRequest(BaseModel):
@@ -61,8 +70,9 @@ def health() -> dict:
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest) -> dict:
+    start = time.perf_counter()
     try:
-        return await agents.run_chat(
+        result = await agents.run_chat(
             message=req.message,
             user_role=req.user_role,
             rag_enabled=req.rag_enabled,
@@ -73,13 +83,18 @@ async def chat(req: ChatRequest) -> dict:
     except OpenAIError as exc:
         logger.exception("LLM call failed")
         raise HTTPException(status_code=502, detail=f"LLM endpoint error: {exc}") from exc
+    telemetry.record_chat(result, req.user_role, req.security_level,
+                          latency_ms=(time.perf_counter() - start) * 1000)
+    return result
 
 
 @app.post("/approve/{approval_id}")
 def approve(approval_id: str, req: ApprovalRequest) -> dict:
     """Human approves or rejects a paused sensitive action (Level 3 HITL)."""
     try:
-        return server.resolve_approval(approval_id, req.approved)
+        decision = server.resolve_approval(approval_id, req.approved)
+        telemetry.resolve_approval(approval_id, req.approved)
+        return decision
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"Unknown approval_id {approval_id}") from exc
     except ValueError as exc:
@@ -97,4 +112,34 @@ async def redteam(req: RedTeamRequest) -> dict:
     invalid = [lvl for lvl in req.levels if lvl not in range(4)]
     if invalid or not req.levels:
         raise HTTPException(status_code=422, detail=f"Invalid levels: {req.levels}")
-    return await run_redteam(sorted(set(req.levels)))
+    global _last_redteam
+    report = await run_redteam(sorted(set(req.levels)))
+    for probe_result in report["results"]:
+        telemetry.record_probe(probe_result)
+    _last_redteam = report
+    return report
+
+
+@app.get("/redteam/report", response_class=HTMLResponse)
+def redteam_report(download: bool = False) -> HTMLResponse:
+    """Executive Security Audit Report (self-contained HTML) of the last red-teaming run."""
+    if _last_redteam is None:
+        raise HTTPException(status_code=404, detail="No red-teaming run yet: POST /redteam first")
+    headers = {}
+    if download:
+        stamp = _last_redteam["generated_at"][:10]
+        headers["Content-Disposition"] = f'attachment; filename="security-audit-report-{stamp}.html"'
+    return HTMLResponse(render_html(_last_redteam), headers=headers)
+
+
+@app.get("/metrics/soc")
+def soc_metrics(recent: int = 25) -> dict:
+    """Blue Team / SOC KPIs aggregated from every /chat turn and red-teaming probe."""
+    return telemetry.soc_metrics(recent=max(1, min(recent, 200)))
+
+
+@app.post("/metrics/soc/reset")
+def soc_reset() -> dict:
+    """Clear the SOC event log (run before a demo)."""
+    telemetry.reset()
+    return {"status": "reset", "total_requests": 0}

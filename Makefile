@@ -13,7 +13,7 @@ UI_IMAGE       := $(IMAGE_REGISTRY)/agent-security-ui:$(IMAGE_TAG)
 KUSTOMIZE_DIR  := deploy/kustomize
 
 .PHONY: help install test-llm seed test-rag run-backend run-ui test-level0 test-levels-1-2 test-level3 redteam \
-        test-deploy build-images push-images deploy undeploy
+        test-deploy test-soc build-images push-images deploy undeploy
 
 help:
 	@echo "Targets:"
@@ -28,6 +28,7 @@ help:
 	@echo "  test-level3  Level 3 HITL + DLP tests (requires .env + LLM)"
 	@echo "  redteam      Run red-teaming probes, Level 0 vs Level 3 (requires .env + LLM)"
 	@echo "  test-deploy  Validate Containerfiles + Kustomize manifests (offline)"
+	@echo "  test-soc     SOC telemetry, HTML audit report and UI helpers (offline)"
 	@echo "  build-images Build backend/UI images with $(CONTAINER_CLI) (IMAGE_REGISTRY=$(IMAGE_REGISTRY))"
 	@echo "  push-images  Push both images to IMAGE_REGISTRY"
 	@echo "  deploy       Apply the secret + kustomize to the current OpenShift project"
@@ -93,3 +94,6 @@ deploy:
 undeploy:
 	oc delete -k $(KUSTOMIZE_DIR)/ --ignore-not-found
 	oc delete secret llm-endpoint --ignore-not-found
+
+test-soc:
+	$(PY) -m pytest tests/test_soc_and_report.py tests/test_ui_components.py -v
